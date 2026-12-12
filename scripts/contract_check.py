@@ -1,10 +1,16 @@
 """Ручная проверка контракта autolrc на коротком фрагменте.
 
+ffmpeg при необходимости ставится шимом imageio-ffmpeg в `<project>/.bin`
+и добавляется в PATH текущего процесса, поэтому дочерний autolrc его видит.
+
 Запуск:
   python -m scripts.contract_check --audio excerpt.wav --lyrics lyrics.txt --outdir tmp/contract
 """
 import argparse, json, re, subprocess, sys
 from pathlib import Path
+
+from config import PROJECT_ROOT
+from utils import ensure_ffmpeg
 
 TIMESTAMP = re.compile(r"\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]")
 
@@ -36,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default="small")
     args = p.parse_args(argv)
     args.outdir.mkdir(parents=True, exist_ok=True)
+    ensure_ffmpeg(PROJECT_ROOT)
     out = args.outdir / "lyrics.lrc"
     cmd = [sys.executable, "-m", "autolrc", "align",
            "--audio", str(args.audio), "--lyrics", str(args.lyrics),

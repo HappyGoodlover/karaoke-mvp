@@ -1,0 +1,15 @@
+yt-dlp[default]>=2026.12.6
+demucs==4.1.0
+autolrc-tools==0.3.2
+stable-ts>=2.19.1
+rapidfuzz>=3.9
+tqdm>=4.66
+moviepy==2.2.1
+Pillow>=11,<12
+numpy>=1.26
+requests>=2.32
+python-slugify>=8.0
+mutagen>=1.47
+python-dotenv>=1.0
+imageio-ffmpeg>=0.6
+pytest>=8

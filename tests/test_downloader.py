@@ -43,3 +43,28 @@ def test_local_track_reads_tags_fallback_and_duration(tmp_path):
     track = local_track(src, "Кино - Группа крови", None, song_dir)
     assert track.artist == "Кино" and track.title == "Группа крови"
     assert track.source_path.exists() and 0.9 < track.duration < 1.1
+
+def _write_wav(path):
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(8000); f.writeframes(b"\x00\x00" * 8000)
+
+def test_local_track_explicit_song_beats_filename(tmp_path):
+    src = tmp_path / "track.wav"
+    _write_wav(src)
+    song_dir = tmp_path / "cache1"; song_dir.mkdir()
+    track = local_track(src, "Кино - Группа крови", None, song_dir)
+    assert track.artist == "Кино" and track.title == "Группа крови"
+
+def test_local_track_explicit_artist_and_title_win(tmp_path):
+    src = tmp_path / "track.wav"
+    _write_wav(src)
+    song_dir = tmp_path / "cache2"; song_dir.mkdir()
+    track = local_track(src, "Группа крови", "Кино", song_dir)
+    assert track.artist == "Кино" and track.title == "Группа крови"
+
+def test_local_track_artist_falls_back_to_filename(tmp_path):
+    src = tmp_path / "Кино - Группа крови.wav"
+    _write_wav(src)
+    song_dir = tmp_path / "cache3"; song_dir.mkdir()
+    track = local_track(src, "Группа крови", None, song_dir)
+    assert track.artist == "Кино" and track.title == "Группа крови"

@@ -242,8 +242,9 @@ def _read_easy_tags(path: Path) -> tuple[str | None, str | None]:
 def local_track(path: Path, song: str, artist: str | None, song_dir: Path) -> Track:
     """Скопировать локальный аудиофайл в кэш и описать его как `Track`.
 
-    Название/исполнитель берутся из тегов, а без тегов — из имени файла
-    через `split_song_query`; длительность — через `probe_duration`.
+    Приоритет названия/исполнителя (design §8.2): явные `--song`/`--artist`
+    (с разбором `Артист - Название` в `song`), затем теги mutagen, затем имя
+    файла через `split_song_query`; длительность — через `probe_duration`.
     """
     source = Path(path)
     if not source.is_file():
@@ -255,11 +256,16 @@ def local_track(path: Path, song: str, artist: str | None, song_dir: Path) -> Tr
     if source.resolve() != destination.resolve():
         shutil.copy2(source, destination)
 
+    explicit_artist, explicit_title = split_song_query(song, artist)
     tag_title, tag_artist = _read_easy_tags(destination)
-    if tag_title:
-        title, resolved_artist = tag_title, tag_artist
-    else:
-        resolved_artist, title = split_song_query(source.stem, None)
+    stem_artist, stem_title = split_song_query(source.stem, None)
+    title = (explicit_title or "").strip() or tag_title or stem_title
+    resolved_artist = (
+        (explicit_artist or "").strip()
+        or tag_artist
+        or stem_artist
+        or None
+    )
 
     return Track(
         title=title,

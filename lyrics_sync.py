@@ -10,6 +10,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import requests
 from rapidfuzz import fuzz
@@ -18,6 +19,10 @@ from config import LRCLIB_USER_AGENT
 from separator import is_cuda_oom
 from utils import (AlignmentError, KaraokeError, LyricsNotFoundError,
                    probe_duration, run_command)
+
+if TYPE_CHECKING:
+    from config import Settings
+    from downloader import Track
 
 TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 WORD_RE = re.compile(r"<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>")
@@ -319,6 +324,45 @@ def fetch_lrclib(
             hint="уточните название/артиста или передайте --lyrics путь/к/тексту.txt",
         )
     return record
+
+
+@dataclass
+class LyricsBundle:
+    """Эталонный текст песни и, если есть, готовые синхронизированные LRC."""
+
+    text: str
+    synced_lrc: str | None
+    source: str  # "user" | "lrclib"
+    record_id: int | None = None
+    track_name: str | None = None
+    artist_name: str | None = None
+
+
+def ensure_reference_lyrics(settings: Settings, track: Track, song_dir: Path,
+                            session: requests.Session | None = None) -> LyricsBundle:
+    """Взять текст из ``--lyrics`` или найти подходящую запись в LRCLIB."""
+    if settings.lyrics_path:
+        raw = Path(settings.lyrics_path).read_text(encoding="utf-8", errors="replace")
+        synced = raw if Path(settings.lyrics_path).suffix.lower() == ".lrc" else None
+        text = strip_lrc_tags(raw) if synced else raw
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            raise LyricsNotFoundError(
+                "текст",
+                f"файл {settings.lyrics_path} пуст",
+                hint="заполните файл текстом песни",
+            )
+        return LyricsBundle("\n".join(lines), synced, "user")
+    record = fetch_lrclib(track.title, track.artist, track.duration, session=session)
+    text = record_reference_text(record)
+    return LyricsBundle(
+        text,
+        record.synced_lyrics or None,
+        "lrclib",
+        record.id,
+        record.track_name,
+        record.artist_name,
+    )
 
 
 # --- Выравнивание autolrc -----------------------------------------------------

@@ -1,0 +1,142 @@
+import math
+import struct
+import wave
+from pathlib import Path
+
+from PIL import Image
+
+from backgrounds import load_background_set, save_background_set
+from cache import reset_stage
+from config import Settings
+from downloader import Track
+from lyrics_sync import LyricsBundle
+from main import run
+
+
+def write_tone(path: Path, freq: int = 440, seconds: float = 1.0,
+               rate: int = 16000) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    frames = int(rate * seconds)
+    samples = [
+        int(12000 * math.sin(2 * math.pi * freq * index / rate))
+        for index in range(frames)
+    ]
+    with wave.open(str(target), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(struct.pack(f"<{frames}h", *samples))
+    return target
+
+
+def test_pipeline_idempotent_and_separate_reset(tmp_path, monkeypatch):
+    settings = Settings(
+        song="Кино - Группа крови",
+        cache_dir=tmp_path / "cache",
+        output_dir=tmp_path / "output",
+        genre="rock",
+        fps=12,
+        resolution="720p",
+    )
+    counts = {
+        "download": 0,
+        "lyrics": 0,
+        "separate": 0,
+        "align": 0,
+        "backgrounds": 0,
+        "build": 0,
+    }
+
+    def fake_download(settings, song_dir, logger):
+        counts["download"] += 1
+        path = write_tone(Path(song_dir) / "source.wav")
+        return Track("Группа крови", "Кино", 1.0, path)
+
+    def fake_lyrics(settings, track, song_dir, session=None):
+        counts["lyrics"] += 1
+        return LyricsBundle(
+            "Привет\nВторой",
+            "[00:00.10]Привет\n[00:00.50]Второй\n",
+            "lrclib",
+        )
+
+    def fake_separate(source, song_dir, *, device, model, project_root, logger):
+        counts["separate"] += 1
+        vocals = write_tone(Path(song_dir) / "vocals.wav", 440)
+        instrumental = write_tone(Path(song_dir) / "instrumental.wav", 220)
+        return vocals, instrumental
+
+    def fake_align(audio, lyrics_txt, out_dir, *, title, artist, lang, model,
+                   device, project_root, synced_lrc, logger, runner=None):
+        counts["align"] += 1
+        lrc = Path(out_dir) / "lyrics.lrc"
+        lrc.write_text(
+            "[00:00.10]Привет\n[00:00.50]Второй\n", encoding="utf-8"
+        )
+        return lrc
+
+    def fake_backgrounds(settings, logger, session=None):
+        directory = Path(settings.cache_dir) / "backgrounds" / settings.genre
+        cached = load_background_set(directory)
+        if cached is not None and len(cached.paths) == 3:
+            return cached
+        counts["backgrounds"] += 1
+        directory.mkdir(parents=True, exist_ok=True)
+        images = [
+            Image.new("RGB", (16, 16), (40 * index, 20, 60))
+            for index in range(3)
+        ]
+        return save_background_set(
+            directory, images, [None, None, None], [None, None, None]
+        )
+
+    def fake_build(spec, logger=None):
+        counts["build"] += 1
+        out = Path(spec.output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"fake-mp4")
+        return out
+
+    monkeypatch.setattr("main.ensure_environment", lambda settings: None)
+    monkeypatch.setattr("main.download_track", fake_download)
+    monkeypatch.setattr("main.ensure_reference_lyrics", fake_lyrics)
+    monkeypatch.setattr("main.separate", fake_separate)
+    monkeypatch.setattr("main.align_with_fallback", fake_align)
+    monkeypatch.setattr("main.ensure_backgrounds", fake_backgrounds)
+    monkeypatch.setattr("main.build_video", fake_build)
+
+    first = run(settings)
+    assert first.is_file() and first.suffix == ".mp4"
+    assert first == settings.output_dir / "kino-gruppa-krovi_karaoke.mp4"
+    assert counts == {
+        "download": 1,
+        "lyrics": 1,
+        "separate": 1,
+        "align": 1,
+        "backgrounds": 1,
+        "build": 1,
+    }
+
+    second = run(settings)
+    assert second == first
+    assert counts == {
+        "download": 1,
+        "lyrics": 1,
+        "separate": 1,
+        "align": 1,
+        "backgrounds": 1,
+        "build": 1,
+    }
+
+    reset_stage(settings, "separate")
+    third = run(settings)
+    assert third.is_file()
+    assert counts == {
+        "download": 1,
+        "lyrics": 1,
+        "separate": 2,
+        "align": 2,
+        "backgrounds": 1,
+        "build": 2,
+    }

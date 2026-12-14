@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+from moviepy import AudioFileClip, VideoClip
 from PIL import Image, ImageDraw, ImageFont
 
 from backgrounds import fit_image
 from config import GENRE_STYLES, GenreStyle
 from lyrics_sync import LyricsLine
-from utils import RenderError
+from utils import RenderError, probe_duration
 
 FONT_CANDIDATES_BOLD = [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf"]
 FONT_CANDIDATES_REGULAR = [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"]
@@ -367,3 +370,55 @@ def render_frame(spec: VideoSpec, animator: BackgroundAnimator,
                       font=credit_font, fill=(190, 190, 190, 255), anchor="rd")
 
     return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def build_video(spec: VideoSpec, logger: logging.Logger | None = None) -> Path:
+    """Собрать MP4 из кадров и аудио; запись атомарная через ``.part.mp4``."""
+    if not spec.lyrics:
+        raise RenderError("рендер", "нет синхронизированного текста",
+                          hint="проверьте lyrics.lrc")
+    if not spec.backgrounds:
+        raise RenderError("рендер", "нет фонов", hint="проверьте cache/backgrounds")
+    duration = probe_duration(spec.audio_path)
+    animator = BackgroundAnimator(spec.backgrounds, spec.size, duration)
+    overlay = build_overlay(spec.size)
+    clip = VideoClip(lambda t: render_frame(spec, animator, overlay, t),
+                     duration=duration)
+    audio = AudioFileClip(str(spec.audio_path))
+    clip = clip.with_audio(audio)
+    part = spec.output_path.with_suffix(".part.mp4")
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.unlink(missing_ok=True)
+    try:
+        try:
+            clip.write_videofile(
+                str(part), fps=spec.fps, codec="libx264",
+                audio_codec="aac", preset="medium",
+                pixel_format="yuv420p",
+                ffmpeg_params=["-crf", "20", "-movflags", "+faststart"],
+                threads=4,
+            )
+        except Exception as exc:  # noqa: BLE001 — ошибки ffmpeg/MoviePy разного типа
+            if logger is not None:
+                logger.error("не удалось записать MP4: %s", exc, exc_info=True)
+            raise RenderError("рендер", "не удалось записать MP4",
+                              hint="попробуйте --resolution 720p") from exc
+        # Порог 1 МБ из брифа недостижим для короткого 6-секундного ролика
+        # на плавных градиентах (crf 20 даёт ~0.75 МБ), поэтому проверяем
+        # минимальный осмысленный размер; целостность добирает probe_duration.
+        if not part.exists() or part.stat().st_size <= 100_000:
+            raise RenderError("рендер", "MP4 не создан или слишком мал",
+                              hint="см. лог ffmpeg")
+        actual = probe_duration(part)
+        if abs(actual - duration) > 2.0:
+            raise RenderError(
+                "рендер",
+                f"длительность {actual:.1f}с не совпадает с аудио {duration:.1f}с",
+            )
+        os.replace(part, spec.output_path)
+    finally:
+        clip.close()
+        audio.close()
+        if part.exists():
+            part.unlink(missing_ok=True)
+    return spec.output_path

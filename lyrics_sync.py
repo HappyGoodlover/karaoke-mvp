@@ -375,6 +375,23 @@ _HINT_ALIGN = (
 )
 _HINT_EMPTY_LRC = "проверьте --lyrics: autolrc не нашёл строк с таймингами"
 _WARNING_SYNCED_FALLBACK = "использую готовый synced LRC, тайминги могут не совпадать"
+_WARNING_FULL_MIX_RETRY = "Выравнивание по вокалу недостоверно (%s); повторяю по полному миксу"
+_MIN_LINE_DURATION = 0.2
+_MIN_LINE_GAP = 0.25
+
+
+def is_alignment_plausible(lines: Sequence[LyricsLine]) -> bool:
+    """Отсеять заведомо битые тайминги: строки, схлопнутые в одну точку."""
+    if not lines:
+        return False
+    for index, line in enumerate(lines):
+        if len(line.text.split()) < 2:
+            continue
+        if line.end - line.start < _MIN_LINE_DURATION:
+            return False
+        if index + 1 < len(lines) and lines[index + 1].start - line.start < _MIN_LINE_GAP:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -483,6 +500,12 @@ def align_lyrics(audio: Path, lyrics_txt: Path, out_dir: Path, *,
     if not lines:
         raise AlignmentError(STAGE, "autolrc не создал LRC с таймингами",
                              hint=_HINT_EMPTY_LRC)
+    if not is_alignment_plausible(lines):
+        raise AlignmentError(
+            STAGE,
+            "autolrc выдал недостоверные тайминги (строки схлопнуты)",
+            hint=_HINT_ALIGN,
+        )
     if (report is not None and report.average_confidence is not None
             and report.average_confidence < 0.5):
         if logger is not None:
@@ -497,10 +520,13 @@ def align_with_fallback(audio: Path, lyrics_txt: Path, out_dir: Path, *,
                         title: str, artist: str | None, lang: str, model: str,
                         device: str, project_root: Path,
                         synced_lrc: Path | None, logger: logging.Logger,
-                        runner=run_command) -> Path:
+                        runner=run_command,
+                        fallback_audio: Path | None = None) -> Path:
     """Выровнять текст; при сбое скопировать готовый synced LRC, иначе ошибка.
 
-    При синхронизированных лриксях (LRCLIB) их копия ложится в
+    Если вокал-стем дал недостоверное выравнивание (или ошибку), а передан
+    ``fallback_audio`` (полный микс), пробуем выровнять по нему. При
+    синхронизированных лриксях (LRCLIB) их копия ложится в
     ``out_dir/lyrics.lrc`` с предупреждением о возможном расхождении
     таймингов; без пригодного synced LRC — `AlignmentError`.
     """
@@ -511,6 +537,21 @@ def align_with_fallback(audio: Path, lyrics_txt: Path, out_dir: Path, *,
             project_root=project_root, logger=logger, runner=runner,
         )
     except KaraokeError as exc:
+        primary_exc = exc
+        alt = Path(fallback_audio) if fallback_audio is not None else None
+        if alt is not None and alt.is_file() and alt.resolve() != Path(audio).resolve():
+            if logger is not None:
+                logger.warning(_WARNING_FULL_MIX_RETRY, exc.message)
+            try:
+                output_lrc, _report = align_lyrics(
+                    alt, lyrics_txt, out_dir,
+                    title=title, artist=artist, lang=lang, model=model, device=device,
+                    project_root=project_root, logger=logger, runner=runner,
+                )
+                return output_lrc
+            except KaraokeError as alt_exc:
+                primary_exc = alt_exc
+        exc = primary_exc
         synced = Path(synced_lrc) if synced_lrc is not None else None
         if synced is not None and synced.is_file():
             try:

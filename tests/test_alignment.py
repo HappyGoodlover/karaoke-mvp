@@ -1,8 +1,9 @@
 import json
 from pathlib import Path
 import pytest
-from lyrics_sync import (AlignmentError, KaraokeError, align_lyrics, align_with_fallback,
-                         build_autolrc_command, read_alignment_report)
+from lyrics_sync import (AlignmentError, KaraokeError, LyricsLine, align_lyrics,
+                         align_with_fallback, build_autolrc_command,
+                         is_alignment_plausible, read_alignment_report)
 
 def test_command_includes_required_flags(tmp_path):
     cmd = build_autolrc_command(Path("vocals.wav"), Path("lyrics.txt"), Path("lyrics.lrc"),
@@ -118,3 +119,59 @@ def test_fallback_unparseable_synced_lrc_raises(tmp_path):
                             title="x", artist=None, lang="ru", model="small",
                             device="cpu", project_root=tmp_path, synced_lrc=synced,
                             logger=None, runner=fail_runner)
+
+def test_plausibility_flags_collapsed_lines():
+    good = [LyricsLine(0.0, 2.0, "Первая строка"),
+            LyricsLine(2.0, 4.0, "Вторая строка")]
+    assert is_alignment_plausible(good)
+    collapsed = [LyricsLine(20.44, 20.48, "Тёплое место, но улицы ждут"),
+                 LyricsLine(20.48, 20.49, "Отпечатков наших ног")]
+    assert not is_alignment_plausible(collapsed)
+    assert not is_alignment_plausible([])
+
+def test_collapsed_lrc_raises_alignment_error(tmp_path):
+    def collapsed_runner(cmd, **kwargs):
+        (tmp_path / "lyrics.lrc").write_text(
+            "[00:20.44]Тёплое место, но улицы ждут\n"
+            "[00:20.48]Отпечатков наших ног\n"
+            "[00:20.49]Звёздная пыль на сапогах\n",
+            encoding="utf-8",
+        )
+        class CP: returncode = 0; stdout = ""; stderr = ""
+        return CP()
+
+    with pytest.raises(AlignmentError):
+        align_lyrics(Path("vocals.wav"), Path("lyrics.txt"), tmp_path,
+                     title="x", artist=None, lang="ru", model="small",
+                     device="cpu", project_root=tmp_path, logger=None,
+                     runner=collapsed_runner)
+
+def test_fallback_audio_retries_on_full_mix(tmp_path):
+    primary = tmp_path / "vocals.wav"; primary.write_bytes(b"x")
+    mix = tmp_path / "source.mp3"; mix.write_bytes(b"x")
+    out = tmp_path / "lyrics.lrc"
+
+    def mixed_runner(cmd, **kwargs):
+        audio = cmd[cmd.index("--audio") + 1]
+        if audio == str(primary):
+            out.write_text(
+                "[00:20.44]Тёплое место, но улицы ждут\n"
+                "[00:20.48]Отпечатков наших ног\n",
+                encoding="utf-8",
+            )
+        else:
+            out.write_text(
+                "[00:44.52]Тёплое место, но улицы ждут\n"
+                "[00:48.68]Отпечатков наших ног\n"
+                "[01:10.10]Солнечный день в ослепительных снах\n",
+                encoding="utf-8",
+            )
+        class CP: returncode = 0; stdout = ""; stderr = ""
+        return CP()
+
+    lrc = align_with_fallback(primary, Path("lyrics.txt"), tmp_path,
+                              title="x", artist=None, lang="ru", model="small",
+                              device="cpu", project_root=tmp_path, synced_lrc=None,
+                              logger=None, runner=mixed_runner, fallback_audio=mix)
+    assert lrc == out
+    assert out.read_text(encoding="utf-8").startswith("[00:44.52]")

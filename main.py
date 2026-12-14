@@ -16,7 +16,8 @@ from cache import (STAGES, align_key, load_json, render_key, reset_stage,
 from config import CACHE_SCHEMA, GENRES, PROJECT_ROOT, Settings, load_env
 from downloader import Track, download_track
 from lyrics_sync import (align_with_fallback, detect_language,
-                         ensure_reference_lyrics, read_lrc)
+                         ensure_reference_lyrics, is_alignment_plausible,
+                         read_lrc)
 from separator import separate
 from utils import (KaraokeError, SetupError, ensure_ffmpeg, probe_duration,
                    resolve_device, setup_logging, sha256_file, song_slug)
@@ -148,6 +149,15 @@ def _valid_source(path: Path | None) -> bool:
         return probe_duration(candidate) > 0
     except (KaraokeError, OSError):
         return False
+
+
+def _valid_alignment(lrc_path: Path, audio: Path) -> bool:
+    """Кэшированный LRC парсится и не выглядит схлопнутым."""
+    try:
+        lines = read_lrc(lrc_path, probe_duration(audio))
+    except (KaraokeError, OSError):
+        return False
+    return is_alignment_plausible(lines)
 
 
 def _track_from_meta(meta: dict, source: Path) -> Track:
@@ -377,7 +387,7 @@ def run(settings: Settings) -> Path:
     if not (
         lrc_path.exists()
         and meta.get("align_key") == a_key
-        and read_lrc(lrc_path, probe_duration(vocals))
+        and _valid_alignment(lrc_path, vocals)
     ):
         synced = song_dir / "lyrics.synced.lrc"
         align_with_fallback(
@@ -392,6 +402,7 @@ def run(settings: Settings) -> Path:
             project_root=PROJECT_ROOT,
             synced_lrc=synced if synced.exists() else None,
             logger=logger,
+            fallback_audio=source,
         )
         meta["align_key"] = a_key
         save_json(song_dir / "meta.json", meta)

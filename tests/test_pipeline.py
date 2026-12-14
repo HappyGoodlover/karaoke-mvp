@@ -73,7 +73,8 @@ def pipeline(tmp_path, monkeypatch):
         return vocals, instrumental
 
     def fake_align(audio, lyrics_txt, out_dir, *, title, artist, lang, model,
-                   device, project_root, synced_lrc, logger, runner=None):
+                   device, project_root, synced_lrc, logger, runner=None,
+                   fallback_audio=None):
         counts["align"] += 1
         lrc = Path(out_dir) / "lyrics.lrc"
         lrc.write_text(
@@ -224,3 +225,20 @@ def test_non_local_cached_source_clears_stale_local_hash(tmp_path, pipeline):
     assert counts["download"] == 0
     meta = json.loads((song_dir / "meta.json").read_text(encoding="utf-8"))
     assert "local_audio_hash" not in meta
+
+
+def test_collapsed_cached_lrc_is_realigned(tmp_path, pipeline):
+    settings, counts = pipeline
+    run(settings)
+    assert counts["align"] == 1 and counts["build"] == 1
+
+    song_dir = song_cache_dir(settings)
+    (song_dir / "lyrics.lrc").write_text(
+        "[00:20.44]Привет, это длинная строка\n"
+        "[00:20.48]Вторая строка для теста\n",
+        encoding="utf-8",
+    )
+
+    run(settings)
+    assert counts["align"] == 2
+    assert counts["build"] == 1

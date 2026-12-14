@@ -165,9 +165,10 @@ def score_candidate(
         if counterpart:
             score += 0.5 * fuzz.token_set_ratio(artist, counterpart)
 
-    if uploader.strip().casefold().endswith(_TOPIC_SUFFIX):
-        score += 25
-    if channel.strip().casefold().endswith(_TOPIC_SUFFIX):
+    if (
+        uploader.strip().casefold().endswith(_TOPIC_SUFFIX)
+        or channel.strip().casefold().endswith(_TOPIC_SUFFIX)
+    ):
         score += 25
 
     lowered = raw_title.casefold()

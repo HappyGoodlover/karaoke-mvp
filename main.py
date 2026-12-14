@@ -271,6 +271,7 @@ def run(settings: Settings) -> Path:
             track = _track_from_meta(meta, source)
             logger.info("[кэш] использую аудио %s", source)
         else:
+            meta.pop("local_audio_hash", None)
             track = download_track(settings, song_dir, logger)
             fresh = True
 
@@ -411,10 +412,19 @@ def run(settings: Settings) -> Path:
         track.title,
         track.artist,
     )
+    explicit_output = (
+        str(settings.output_path) if settings.output_path is not None else None
+    )
+    output_dir = str(settings.output_dir)
     render_meta = load_json(song_dir / "render.json")
     if (
         render_meta.get("key") == r_key
         and Path(render_meta.get("path", "")).exists()
+        and render_meta.get("output") == explicit_output
+        and (
+            explicit_output is not None
+            or render_meta.get("output_dir") == output_dir
+        )
     ):
         logger.info("[кэш] готовое видео: %s", render_meta["path"])
         save_json(song_dir / "meta.json", meta)
@@ -443,6 +453,8 @@ def run(settings: Settings) -> Path:
         "path": str(out),
         "genre": settings.genre,
         "resolution": settings.resolution,
+        "output_dir": output_dir,
+        "output": explicit_output,
     })
     save_json(song_dir / "meta.json", meta)
     logger.info("Готово: %s", out)

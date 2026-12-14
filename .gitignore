@@ -6,4 +6,5 @@ __pycache__/
 .bin/
 cache/
 output/
+.autolrc-cache/
 *.part.mp4

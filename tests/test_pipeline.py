@@ -1,13 +1,16 @@
+import dataclasses
+import json
 import math
 import struct
 import wave
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from backgrounds import load_background_set, save_background_set
-from cache import reset_stage
-from config import Settings
+from cache import reset_stage, song_cache_dir
+from config import CACHE_SCHEMA, Settings
 from downloader import Track
 from lyrics_sync import LyricsBundle
 from main import run
@@ -30,7 +33,8 @@ def write_tone(path: Path, freq: int = 440, seconds: float = 1.0,
     return target
 
 
-def test_pipeline_idempotent_and_separate_reset(tmp_path, monkeypatch):
+@pytest.fixture
+def pipeline(tmp_path, monkeypatch):
     settings = Settings(
         song="Кино - Группа крови",
         cache_dir=tmp_path / "cache",
@@ -105,6 +109,11 @@ def test_pipeline_idempotent_and_separate_reset(tmp_path, monkeypatch):
     monkeypatch.setattr("main.align_with_fallback", fake_align)
     monkeypatch.setattr("main.ensure_backgrounds", fake_backgrounds)
     monkeypatch.setattr("main.build_video", fake_build)
+    return settings, counts
+
+
+def test_pipeline_idempotent_and_separate_reset(pipeline):
+    settings, counts = pipeline
 
     first = run(settings)
     assert first.is_file() and first.suffix == ".mp4"
@@ -140,3 +149,53 @@ def test_pipeline_idempotent_and_separate_reset(tmp_path, monkeypatch):
         "backgrounds": 1,
         "build": 2,
     }
+
+
+def test_changed_output_dir_rerenders_then_caches(tmp_path, pipeline):
+    settings, counts = pipeline
+    first = run(settings)
+    assert first.is_file() and counts["build"] == 1
+
+    output2 = tmp_path / "output2"
+    updated = dataclasses.replace(settings, output_dir=output2)
+    second = run(updated)
+    assert counts["build"] == 2
+    assert second.parent == output2
+    assert second.is_file()
+
+    third = run(updated)
+    assert third == second
+    assert counts["build"] == 2
+
+
+def test_changed_explicit_output_rerenders_then_caches(tmp_path, pipeline):
+    settings, counts = pipeline
+    run(settings)
+    assert counts["build"] == 1
+
+    explicit = tmp_path / "explicit.mp4"
+    updated = dataclasses.replace(settings, output_path=explicit)
+    second = run(updated)
+    assert counts["build"] == 2
+    assert second == explicit
+    assert explicit.is_file()
+
+    third = run(updated)
+    assert third == explicit
+    assert counts["build"] == 2
+
+
+def test_non_local_download_clears_stale_local_hash(tmp_path, pipeline):
+    settings, counts = pipeline
+    song_dir = song_cache_dir(settings)
+    song_dir.mkdir(parents=True, exist_ok=True)
+    (song_dir / "meta.json").write_text(
+        json.dumps({"schema": CACHE_SCHEMA, "local_audio_hash": "deadbeef"}),
+        encoding="utf-8",
+    )
+
+    assert settings.audio_path is None
+    run(settings)
+    assert counts["download"] == 1
+    meta = json.loads((song_dir / "meta.json").read_text(encoding="utf-8"))
+    assert "local_audio_hash" not in meta

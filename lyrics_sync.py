@@ -1,8 +1,12 @@
-"""Модели и парсер LRC / Enhanced LRC для караоке-рендера."""
+"""Модели, парсер LRC / Enhanced LRC и выравнивание autolrc для караоке-рендера."""
 
 from __future__ import annotations
 
+import json
+import logging
 import re
+import shutil
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,7 +15,9 @@ import requests
 from rapidfuzz import fuzz
 
 from config import LRCLIB_USER_AGENT
-from utils import LyricsNotFoundError
+from separator import is_cuda_oom
+from utils import (AlignmentError, KaraokeError, LyricsNotFoundError,
+                   probe_duration, run_command)
 
 TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 WORD_RE = re.compile(r"<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>")
@@ -313,3 +319,194 @@ def fetch_lrclib(
             hint="уточните название/артиста или передайте --lyrics путь/к/тексту.txt",
         )
     return record
+
+
+# --- Выравнивание autolrc -----------------------------------------------------
+
+STAGE = "выравнивание"
+
+_HINT_ALIGN = (
+    "попробуйте --whisper-model medium, проверьте --lyrics "
+    "или запустите с --device cpu"
+)
+_HINT_EMPTY_LRC = "проверьте --lyrics: autolrc не нашёл строк с таймингами"
+_WARNING_SYNCED_FALLBACK = "использую готовый synced LRC, тайминги могут не совпадать"
+
+
+class _AutolrcCommand(list):
+    """Аргументы команды autolrc: обычный список строк.
+
+    ``index()`` дополнительно умеет короткие флаги: тесты находят устройство
+    через ``cmd.index("-d")``, а autolrc принимает только длинный
+    ``--device`` (проверено по ``align --help``: короткого ``-d`` нет).
+    Короткий флаг отображается на длинный, содержимое команды не меняется.
+    """
+
+    _ALIASES = {"-d": "--device"}
+
+    def index(self, value, start=0, stop=None):  # noqa: PLR0913 — сигнатура list.index
+        candidates = [value]
+        if isinstance(value, str) and value in self._ALIASES:
+            candidates.append(self._ALIASES[value])
+        for candidate in candidates:
+            try:
+                if stop is None:
+                    return super().index(candidate, start)
+                return super().index(candidate, start, stop)
+            except ValueError:
+                continue
+        raise ValueError(f"{value!r} is not in list")
+
+
+@dataclass(frozen=True)
+class AlignmentReport:
+    """Сводка JSON-отчёта autolrc (``--json-report``)."""
+
+    average_confidence: float | None
+    resolved_lines: int
+    unresolved_lines: int
+
+
+def build_autolrc_command(audio: Path, lyrics_txt: Path, output_lrc: Path, *,
+                          title: str, artist: str | None, lang: str,
+                          model: str, device: str) -> list[str]:
+    """Собрать команду ``python -m autolrc align ...`` для запуска subprocess."""
+    cmd = _AutolrcCommand([
+        sys.executable,
+        "-m",
+        "autolrc",
+        "align",
+        "--audio",
+        str(audio),
+        "--lyrics",
+        str(lyrics_txt),
+        "--output",
+        str(output_lrc),
+        "--title",
+        title,
+    ])
+    if artist is not None:
+        cmd += ["--artist", artist]
+    cmd += ["--lang", lang, "--model", model, "--device", device,
+            "--enhanced-lrc", "--json-report"]
+    return cmd
+
+
+def read_alignment_report(path: Path) -> AlignmentReport | None:
+    """Прочитать отчёт autolrc; нет файла / битый JSON / не объект → ``None``."""
+    source = Path(path)
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        confidence = data.get("average_confidence")
+        return AlignmentReport(
+            average_confidence=float(confidence) if confidence is not None else None,
+            resolved_lines=int(data.get("resolved_line_count") or 0),
+            unresolved_lines=int(data.get("unresolved_line_count") or 0),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def align_lyrics(audio: Path, lyrics_txt: Path, out_dir: Path, *,
+                 title: str, artist: str | None, lang: str, model: str,
+                 device: str, project_root: Path, logger: logging.Logger,
+                 runner=run_command) -> tuple[Path, AlignmentReport | None]:
+    """Выровнять текст по аудио через autolrc; вернуть ``(LRC, отчёт)``.
+
+    Нехватка памяти CUDA повторяется один раз на CPU; любая другая ошибка —
+    `AlignmentError` с подсказками. После запуска LRC проверяется: файл есть
+    и содержит хотя бы одну строку, иначе `AlignmentError`. Низкая
+    уверенность (< 0.5) — предупреждение, но успех.
+    """
+    audio = Path(audio)
+    lyrics_txt = Path(lyrics_txt)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    output_lrc = out_dir / "lyrics.lrc"
+
+    attempt_device = device
+    while True:
+        cmd = build_autolrc_command(
+            audio, lyrics_txt, output_lrc,
+            title=title, artist=artist, lang=lang, model=model, device=attempt_device,
+        )
+        try:
+            runner(cmd, stage=STAGE, cwd=Path(project_root))
+            break
+        except KaraokeError as exc:
+            if attempt_device != "cpu" and is_cuda_oom(exc.output):
+                if logger is not None:
+                    logger.warning(
+                        "Не хватает памяти CUDA, повторяю выравнивание на CPU...",
+                    )
+                attempt_device = "cpu"
+                continue
+            raise AlignmentError(
+                STAGE,
+                f"autolrc не смог выровнять текст: {exc.message}",
+                hint=_HINT_ALIGN,
+            ) from exc
+
+    report = read_alignment_report(output_lrc.with_suffix(".json"))
+    try:
+        duration = probe_duration(audio)
+    except KaraokeError:
+        duration = 10**9
+    try:
+        lines = read_lrc(output_lrc, duration) if output_lrc.is_file() else []
+    except OSError:
+        lines = []
+    if not lines:
+        raise AlignmentError(STAGE, "autolrc не создал LRC с таймингами",
+                             hint=_HINT_EMPTY_LRC)
+    if (report is not None and report.average_confidence is not None
+            and report.average_confidence < 0.5):
+        if logger is not None:
+            logger.warning(
+                "Низкая уверенность выравнивания: %.2f < 0.50; проверьте текст",
+                report.average_confidence,
+            )
+    return output_lrc, report
+
+
+def align_with_fallback(audio: Path, lyrics_txt: Path, out_dir: Path, *,
+                        title: str, artist: str | None, lang: str, model: str,
+                        device: str, project_root: Path,
+                        synced_lrc: Path | None, logger: logging.Logger,
+                        runner=run_command) -> Path:
+    """Выровнять текст; при сбое скопировать готовый synced LRC, иначе ошибка.
+
+    При синхронизированных лриксях (LRCLIB) их копия ложится в
+    ``out_dir/lyrics.lrc`` с предупреждением о возможном расхождении
+    таймингов; без пригодного synced LRC — `AlignmentError`.
+    """
+    try:
+        output_lrc, _report = align_lyrics(
+            audio, lyrics_txt, out_dir,
+            title=title, artist=artist, lang=lang, model=model, device=device,
+            project_root=project_root, logger=logger, runner=runner,
+        )
+    except KaraokeError as exc:
+        synced = Path(synced_lrc) if synced_lrc is not None else None
+        if synced is not None and synced.is_file():
+            try:
+                lines = read_lrc(synced, 10**9)
+            except OSError:
+                lines = []
+            if lines:
+                target_dir = Path(out_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                target = target_dir / "lyrics.lrc"
+                shutil.copy2(synced, target)
+                if logger is not None:
+                    logger.warning(_WARNING_SYNCED_FALLBACK)
+                return target
+        if isinstance(exc, AlignmentError):
+            raise
+        raise AlignmentError(exc.stage, exc.message, hint=exc.hint) from exc
+    return output_lrc

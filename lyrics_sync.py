@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import requests
+from rapidfuzz import fuzz
+
+from utils import LyricsNotFoundError
 
 TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
 WORD_RE = re.compile(r"<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>")
@@ -15,6 +21,33 @@ _ANGLE_TAG_RE = re.compile(r"<[^<>]*>")
 
 # Запас для последней строки, если аудио короче её старта.
 LAST_LINE_FALLBACK = 5.0
+
+_HANGUL_RE = re.compile(r"[가-힯ᄀ-ᇿ㄰-㆏]")
+_KANA_RE = re.compile(r"[぀-ゟ゠-ヿ]")
+_HAN_RE = re.compile(r"[㐀-䶿一-鿿]")
+_CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
+_LATIN_RE = re.compile(r"[A-Za-zÀ-ɏ]")
+
+
+def detect_language(text: str) -> str:
+    """Определить язык текста: ``ru`` / ``en`` / ``ko`` / ``ja`` / ``zh``.
+
+    Порядок: хангыль → ``ko``, кана → ``ja``, хань → ``zh``;
+    иначе сравниваем количество кириллических и латинских букв —
+    кириллица не нулевая и не меньше латиницы → ``ru``,
+    иначе ``latin > 0`` → ``en``, иначе ``en``.
+    """
+    if _HANGUL_RE.search(text):
+        return "ko"
+    if _KANA_RE.search(text):
+        return "ja"
+    if _HAN_RE.search(text):
+        return "zh"
+    cyrillic = len(_CYRILLIC_RE.findall(text))
+    latin = len(_LATIN_RE.findall(text))
+    if cyrillic > 0 and cyrillic >= latin:
+        return "ru"
+    return "en"
 
 
 @dataclass(frozen=True)
@@ -138,3 +171,145 @@ def strip_lrc_tags(text: str) -> str:
     """Оставить только текст: убрать квадратные ``[..]`` и угловые ``<..>`` теги."""
     without_angles = _ANGLE_TAG_RE.sub("", text)
     return _SQUARE_TAG_RE.sub("", without_angles).strip()
+
+
+# --- LRCLIB -----------------------------------------------------------------
+
+LRCLIB_API_URL = "https://lrclib.net/api/search"
+LRCLIB_USER_AGENT = "KaraokeMVP/0.1"
+LRCLIB_TIMEOUT = 20
+# Допуск совпадения длительности записи с длительностью аудио.
+LRCLIB_DURATION_TOLERANCE = 10.0
+
+
+@dataclass(frozen=True)
+class LrclibRecord:
+    """Одна запись из ответа LRCLIB /api/search."""
+
+    id: int
+    track_name: str
+    artist_name: str
+    duration: float | None
+    plain_lyrics: str
+    synced_lyrics: str
+    instrumental: bool
+
+
+def parse_lrclib_record(raw: dict) -> LrclibRecord:
+    """Собрать `LrclibRecord` из сырых полей API (отсутствующие строки → ``""``)."""
+    duration = raw.get("duration")
+    return LrclibRecord(
+        id=int(raw.get("id") or 0),
+        track_name=str(raw.get("trackName") or ""),
+        artist_name=str(raw.get("artistName") or ""),
+        duration=float(duration) if duration is not None else None,
+        plain_lyrics=str(raw.get("plainLyrics") or ""),
+        synced_lyrics=str(raw.get("syncedLyrics") or ""),
+        instrumental=bool(raw.get("instrumental")),
+    )
+
+
+def pick_lrclib_record(
+    records: Sequence[LrclibRecord],
+    duration: float | None,
+    title: str,
+    artist: str | None,
+) -> LrclibRecord | None:
+    """Выбрать лучшую запись: инструменталы отбрасываются, затем близость
+    длительности (допуск 10 с), потом суммарное сходство названия и артиста.
+
+    Если длительность неизвестна (у нас или у записи), она не учитывается —
+    остаётся только сходство.
+    """
+    candidates = [record for record in records if not record.instrumental]
+    if not candidates:
+        return None
+
+    def sort_key(record: LrclibRecord) -> tuple[int, float, float]:
+        if duration is None or record.duration is None:
+            close = True
+            delta = 0.0
+        else:
+            delta = abs(record.duration - duration)
+            close = delta <= LRCLIB_DURATION_TOLERANCE
+        similarity = fuzz.token_set_ratio(title, record.track_name)
+        if artist:
+            similarity += fuzz.token_set_ratio(artist, record.artist_name)
+        return (0 if close else 1, delta, -similarity)
+
+    return min(candidates, key=sort_key)
+
+
+def record_reference_text(record: LrclibRecord) -> str:
+    """Эталонный текст записи: обычные лриксы, иначе текст из синхронизированных."""
+    text = record.plain_lyrics.strip()
+    if not text:
+        text = strip_lrc_tags(record.synced_lyrics)
+    if not text:
+        raise LyricsNotFoundError(
+            "текст",
+            "в записи LRCLIB нет текста",
+            hint="передайте --lyrics путь/к/тексту.txt",
+        )
+    return text
+
+
+def fetch_lrclib(
+    title: str,
+    artist: str | None,
+    duration: float | None,
+    session: requests.Session | None = None,
+) -> LrclibRecord:
+    """Найти запись песни в LRCLIB и вернуть лучшую (или `LyricsNotFoundError`).
+
+    С ``artist`` ищем по паре ``track_name``+``artist_name``, без него — по
+    свободному ``q``; ответ выбирается `pick_lrclib_record`.
+    """
+    http = session or requests.Session()
+    params = (
+        {"track_name": title, "artist_name": artist}
+        if artist
+        else {"q": title}
+    )
+    headers = {"User-Agent": LRCLIB_USER_AGENT}
+
+    try:
+        response = http.get(
+            LRCLIB_API_URL,
+            params=params,
+            headers=headers,
+            timeout=LRCLIB_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise LyricsNotFoundError(
+            "текст",
+            f"не удалось обратиться к LRCLIB: {exc}",
+            hint="проверьте сеть или передайте --lyrics путь/к/тексту.txt",
+        ) from exc
+
+    if response.status_code != 200:
+        raise LyricsNotFoundError(
+            "текст",
+            f"LRCLIB ответил кодом {response.status_code}",
+            hint="попробуйте позже или передайте --lyrics путь/к/тексту.txt",
+        )
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise LyricsNotFoundError(
+            "текст",
+            "LRCLIB вернул некорректный ответ",
+            hint="попробуйте позже или передайте --lyrics путь/к/тексту.txt",
+        ) from exc
+
+    raw_records = payload if isinstance(payload, list) else []
+    records = [parse_lrclib_record(item) for item in raw_records]
+    record = pick_lrclib_record(records, duration, title, artist)
+    if record is None:
+        raise LyricsNotFoundError(
+            "текст",
+            f"LRCLIB не нашёл «{title}»",
+            hint="уточните название/артиста или передайте --lyrics путь/к/тексту.txt",
+        )
+    return record

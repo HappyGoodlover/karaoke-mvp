@@ -263,6 +263,7 @@ def run(settings: Settings) -> Path:
             fresh = True
             meta["local_audio_hash"] = new_hash
     else:
+        meta.pop("local_audio_hash", None)
         if (
             source
             and _valid_source(source)
@@ -271,7 +272,6 @@ def run(settings: Settings) -> Path:
             track = _track_from_meta(meta, source)
             logger.info("[кэш] использую аудио %s", source)
         else:
-            meta.pop("local_audio_hash", None)
             track = download_track(settings, song_dir, logger)
             fresh = True
 

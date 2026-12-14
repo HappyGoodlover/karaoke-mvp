@@ -14,6 +14,7 @@ from config import CACHE_SCHEMA, Settings
 from downloader import Track
 from lyrics_sync import LyricsBundle
 from main import run
+from utils import sha256_file
 
 
 def write_tone(path: Path, freq: int = 440, seconds: float = 1.0,
@@ -197,5 +198,29 @@ def test_non_local_download_clears_stale_local_hash(tmp_path, pipeline):
     assert settings.audio_path is None
     run(settings)
     assert counts["download"] == 1
+    meta = json.loads((song_dir / "meta.json").read_text(encoding="utf-8"))
+    assert "local_audio_hash" not in meta
+
+
+def test_non_local_cached_source_clears_stale_local_hash(tmp_path, pipeline):
+    settings, counts = pipeline
+    song_dir = song_cache_dir(settings)
+    source = write_tone(song_dir / "source.wav")
+    (song_dir / "meta.json").write_text(
+        json.dumps({
+            "schema": CACHE_SCHEMA,
+            "video_id": "abc123",
+            "title": "Группа крови",
+            "artist": "Кино",
+            "duration": 1.0,
+            "source_hash": sha256_file(source),
+            "local_audio_hash": "deadbeef",
+        }),
+        encoding="utf-8",
+    )
+
+    assert settings.audio_path is None
+    run(settings)
+    assert counts["download"] == 0
     meta = json.loads((song_dir / "meta.json").read_text(encoding="utf-8"))
     assert "local_audio_hash" not in meta

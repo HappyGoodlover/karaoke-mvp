@@ -72,3 +72,49 @@ def test_no_fallback_raises_alignment_error(tmp_path):
                             title="x", artist=None, lang="ru", model="small",
                             device="cpu", project_root=tmp_path, synced_lrc=None,
                             logger=None, runner=fail_runner)
+
+def test_empty_lrc_raises_alignment_error(tmp_path):
+    def empty_runner(cmd, **kwargs):
+        (tmp_path / "lyrics.lrc").write_text("", encoding="utf-8")
+        class CP: returncode = 0; stdout = ""; stderr = ""
+        return CP()
+
+    with pytest.raises(AlignmentError):
+        align_lyrics(Path("vocals.wav"), Path("lyrics.txt"), tmp_path,
+                     title="x", artist=None, lang="ru", model="small",
+                     device="cpu", project_root=tmp_path, logger=None,
+                     runner=empty_runner)
+
+def test_low_confidence_warns_but_succeeds(tmp_path):
+    warnings = []
+
+    class RecordingLogger:
+        def warning(self, message, *args):
+            warnings.append(message % args if args else message)
+
+    def low_confidence_runner(cmd, **kwargs):
+        (tmp_path / "lyrics.lrc").write_text("[00:01.00]Привет\n", encoding="utf-8")
+        (tmp_path / "lyrics.json").write_text('{"average_confidence": 0.2}',
+                                              encoding="utf-8")
+        class CP: returncode = 0; stdout = ""; stderr = ""
+        return CP()
+
+    lrc, report = align_lyrics(Path("vocals.wav"), Path("lyrics.txt"), tmp_path,
+                               title="x", artist=None, lang="ru", model="small",
+                               device="cpu", project_root=tmp_path,
+                               logger=RecordingLogger(), runner=low_confidence_runner)
+    assert lrc.exists() and report is not None and report.average_confidence == 0.2
+    assert any("Низкая уверенность" in message for message in warnings)
+
+def test_fallback_unparseable_synced_lrc_raises(tmp_path):
+    synced = tmp_path / "lyrics.synced.lrc"
+    synced.write_text("[aa:bb]bad\n", encoding="utf-8")
+
+    def fail_runner(cmd, **kwargs):
+        raise KaraokeError("выравнивание", "boom")
+
+    with pytest.raises(AlignmentError):
+        align_with_fallback(Path("v.wav"), Path("l.txt"), tmp_path / "out",
+                            title="x", artist=None, lang="ru", model="small",
+                            device="cpu", project_root=tmp_path, synced_lrc=synced,
+                            logger=None, runner=fail_runner)

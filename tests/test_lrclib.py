@@ -1,6 +1,8 @@
 import pytest
+import requests
 from lyrics_sync import (LrclibRecord, LyricsNotFoundError, fetch_lrclib,
-                         pick_lrclib_record, record_reference_text)
+                         parse_lrclib_record, pick_lrclib_record,
+                         record_reference_text)
 
 def rec(id=1, duration=200.0, title="Группа крови", artist="Кино",
         plain="Текст", synced="", instrumental=False):
@@ -57,3 +59,77 @@ def test_fetch_without_artist_uses_q():
     with pytest.raises(LyricsNotFoundError):
         fetch_lrclib("Название", None, 100, session=session)
     assert session.calls[0][1]["params"] == {"q": "Название"}
+
+
+# --- Покрытие путей ошибок fetch_lrclib и parse_lrclib_record ---
+
+
+class StubSession:
+    """Сессия, возвращающая заранее заданный ответ и записывающая вызовы."""
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.response
+
+
+class ErrorResponse:
+    status_code = 500
+
+    def json(self):
+        return {"message": "internal server error"}
+
+
+class InvalidJsonResponse:
+    status_code = 200
+
+    def json(self):
+        raise ValueError("not json")
+
+
+class BrokenSession:
+    """Сессия, падающая на сетевом уровне."""
+
+    def get(self, url, **kwargs):
+        raise requests.ConnectionError("connection refused")
+
+
+def test_fetch_network_error_raises_lyrics_not_found():
+    with pytest.raises(LyricsNotFoundError) as exc_info:
+        fetch_lrclib("Группа крови", "Кино", 200, session=BrokenSession())
+    assert exc_info.value.stage == "текст"
+
+
+def test_fetch_non_200_raises_lyrics_not_found():
+    with pytest.raises(LyricsNotFoundError) as exc_info:
+        fetch_lrclib("Группа крови", "Кино", 200, session=StubSession(ErrorResponse()))
+    assert "LRCLIB ответил кодом 500" in exc_info.value.message
+
+
+def test_fetch_invalid_json_raises_lyrics_not_found():
+    with pytest.raises(LyricsNotFoundError) as exc_info:
+        fetch_lrclib(
+            "Группа крови", "Кино", 200, session=StubSession(InvalidJsonResponse())
+        )
+    assert "LRCLIB вернул некорректный ответ" in exc_info.value.message
+
+
+def test_parse_lrclib_record_maps_fields_and_defaults():
+    raw = {
+        "id": 42,
+        "trackName": "Группа крови",
+        "artistName": "Кино",
+        "duration": 200,
+        "plainLyrics": "Текст",
+        "syncedLyrics": "[00:01.00]Текст",
+        "instrumental": True,
+    }
+    assert parse_lrclib_record(raw) == LrclibRecord(
+        42, "Группа крови", "Кино", 200.0, "Текст", "[00:01.00]Текст", True
+    )
+
+    minimal = parse_lrclib_record({"id": 7})
+    assert minimal == LrclibRecord(7, "", "", None, "", "", False)

@@ -10,6 +10,7 @@ from pathlib import Path
 import requests
 from rapidfuzz import fuzz
 
+from config import LRCLIB_USER_AGENT
 from utils import LyricsNotFoundError
 
 TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]")
@@ -176,7 +177,6 @@ def strip_lrc_tags(text: str) -> str:
 # --- LRCLIB -----------------------------------------------------------------
 
 LRCLIB_API_URL = "https://lrclib.net/api/search"
-LRCLIB_USER_AGENT = "KaraokeMVP/0.1"
 LRCLIB_TIMEOUT = 20
 # Допуск совпадения длительности записи с длительностью аудио.
 LRCLIB_DURATION_TOLERANCE = 10.0

@@ -50,8 +50,8 @@ def test_cuda_oom_retries_on_cpu(tmp_path):
                                device="cuda", project_root=tmp_path, logger=None,
                                runner=fake_runner)
     assert lrc.exists() and len(calls) == 2
-    assert calls[0][calls[0].index("-d") + 1] == "cuda"
-    assert calls[1][calls[1].index("-d") + 1] == "cpu"
+    assert calls[0][calls[0].index("--device") + 1] == "cuda"
+    assert calls[1][calls[1].index("--device") + 1] == "cpu"
 
 def test_fallback_copies_synced_lrc(tmp_path):
     synced = tmp_path / "lyrics.synced.lrc"

@@ -333,31 +333,6 @@ _HINT_EMPTY_LRC = "проверьте --lyrics: autolrc не нашёл стро
 _WARNING_SYNCED_FALLBACK = "использую готовый synced LRC, тайминги могут не совпадать"
 
 
-class _AutolrcCommand(list):
-    """Аргументы команды autolrc: обычный список строк.
-
-    ``index()`` дополнительно умеет короткие флаги: тесты находят устройство
-    через ``cmd.index("-d")``, а autolrc принимает только длинный
-    ``--device`` (проверено по ``align --help``: короткого ``-d`` нет).
-    Короткий флаг отображается на длинный, содержимое команды не меняется.
-    """
-
-    _ALIASES = {"-d": "--device"}
-
-    def index(self, value, start=0, stop=None):  # noqa: PLR0913 — сигнатура list.index
-        candidates = [value]
-        if isinstance(value, str) and value in self._ALIASES:
-            candidates.append(self._ALIASES[value])
-        for candidate in candidates:
-            try:
-                if stop is None:
-                    return super().index(candidate, start)
-                return super().index(candidate, start, stop)
-            except ValueError:
-                continue
-        raise ValueError(f"{value!r} is not in list")
-
-
 @dataclass(frozen=True)
 class AlignmentReport:
     """Сводка JSON-отчёта autolrc (``--json-report``)."""
@@ -371,7 +346,7 @@ def build_autolrc_command(audio: Path, lyrics_txt: Path, output_lrc: Path, *,
                           title: str, artist: str | None, lang: str,
                           model: str, device: str) -> list[str]:
     """Собрать команду ``python -m autolrc align ...`` для запуска subprocess."""
-    cmd = _AutolrcCommand([
+    cmd = [
         sys.executable,
         "-m",
         "autolrc",
@@ -384,7 +359,7 @@ def build_autolrc_command(audio: Path, lyrics_txt: Path, output_lrc: Path, *,
         str(output_lrc),
         "--title",
         title,
-    ])
+    ]
     if artist is not None:
         cmd += ["--artist", artist]
     cmd += ["--lang", lang, "--model", model, "--device", device,

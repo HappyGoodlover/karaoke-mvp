@@ -49,8 +49,10 @@ def test_fetch_uses_track_and_artist_params():
                              "instrumental": False}])
     result = fetch_lrclib("Группа крови", "Кино", 200, session=session)
     assert result.id == 7
-    url, kwargs = session.calls[0]
-    assert url == "https://lrclib.net/api/search"
+    search_calls = [(url, kwargs) for url, kwargs in session.calls
+                    if url == "https://lrclib.net/api/search"]
+    assert search_calls, "должен вызываться /api/search"
+    _, kwargs = search_calls[0]
     assert kwargs["params"] == {"track_name": "Группа крови", "artist_name": "Кино"}
     assert kwargs["headers"]["User-Agent"].startswith("KaraokeMVP/")
 
@@ -119,6 +121,15 @@ class StatusResponse:
         return {"message": "temporary"}
 
 
+class JsonResponse:
+    def __init__(self, status_code, data):
+        self.status_code = status_code
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
 class FlakySession:
     """Первые ошибки — исключение/статус, затем валидный ответ со списком записей."""
 
@@ -128,6 +139,8 @@ class FlakySession:
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
+        if url.endswith("/api/get"):
+            return StatusResponse(404)
         if self.failures:
             failure = self.failures.pop(0)
             if isinstance(failure, Exception):
@@ -173,7 +186,7 @@ def test_fetch_retries_after_transient_timeout(monkeypatch):
     session = FlakySession([requests.Timeout("read timed out")])
     result = fetch_lrclib("Группа крови", "Кино", 200, session=session)
     assert result.id == 7
-    assert len(session.calls) == 2
+    assert len(session.calls) == 3  # /api/get (404) + 2 попытки /api/search
     assert sleeps == [1.0]
 
 
@@ -183,7 +196,7 @@ def test_fetch_retries_5xx_then_succeeds(monkeypatch):
     session = FlakySession([503])
     result = fetch_lrclib("Группа крови", "Кино", 200, session=session)
     assert result.id == 7
-    assert len(session.calls) == 2
+    assert len(session.calls) == 3  # /api/get (404) + 2 попытки /api/search
     assert sleeps == [1.0]
 
 
@@ -235,3 +248,55 @@ def test_parse_lrclib_record_maps_fields_and_defaults():
 
     minimal = parse_lrclib_record({"id": 7})
     assert minimal == LrclibRecord(7, "", "", None, "", "", False)
+
+
+class GetSession:
+    """Отвечает по-разному на лёгкий /api/get и на /api/search."""
+
+    def __init__(self, get_response, search_response=None):
+        self.get_response = get_response
+        self.search_response = search_response
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        outcome = (self.get_response if url.endswith("/api/get")
+                   else self.search_response)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def test_fetch_prefers_light_get_endpoint():
+    session = GetSession(
+        JsonResponse(200, _valid_record()),
+        JsonResponse(200, [{**_valid_record(), "id": 99}]),
+    )
+    result = fetch_lrclib("Группа крови", "Кино", 200.0, session=session)
+    assert result.id == 7
+    assert len(session.calls) == 1
+    url, kwargs = session.calls[0]
+    assert url == "https://lrclib.net/api/get"
+    assert kwargs["params"] == {
+        "track_name": "Группа крови",
+        "artist_name": "Кино",
+        "duration": 200.0,
+    }
+
+
+def test_fetch_falls_back_to_search_when_get_returns_404(monkeypatch):
+    monkeypatch.setattr("lyrics_sync.time.sleep", lambda _seconds: None)
+    session = GetSession(
+        JsonResponse(404, {"message": "not found"}),
+        JsonResponse(200, [_valid_record()]),
+    )
+    result = fetch_lrclib("Группа крови", "Кино", 200.0, session=session)
+    assert result.id == 7
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.calls] == ["get", "search"]
+
+
+def test_fetch_skips_get_when_duration_unknown():
+    session = FakeSession([_valid_record()])
+    result = fetch_lrclib("Группа крови", "Кино", None, session=session)
+    assert result.id == 7
+    assert all(url.endswith("/api/search") for url, _ in session.calls)

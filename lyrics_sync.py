@@ -189,7 +189,9 @@ def strip_lrc_tags(text: str) -> str:
 # --- LRCLIB -----------------------------------------------------------------
 
 LRCLIB_API_URL = "https://lrclib.net/api/search"
+LRCLIB_GET_URL = "https://lrclib.net/api/get"
 LRCLIB_TIMEOUT = 20
+LRCLIB_GET_TIMEOUT = 10
 LRCLIB_Q_TIMEOUT = 8
 LRCLIB_ATTEMPTS = 3
 LRCLIB_BACKOFF_SECONDS = 1.0
@@ -199,14 +201,14 @@ log = logging.getLogger("karaoke")
 LRCLIB_DURATION_TOLERANCE = 10.0
 
 
-def _lrclib_search(http, params: dict, headers: dict, *,
-                   attempts: int = LRCLIB_ATTEMPTS,
-                   timeout: float = LRCLIB_TIMEOUT):
+def _lrclib_request(http, url: str, params: dict, headers: dict, *,
+                    attempts: int = LRCLIB_ATTEMPTS,
+                    timeout: float = LRCLIB_TIMEOUT):
     """GET к LRCLIB с повторами при сетевых сбоях и временных 5xx/429."""
     for attempt in range(1, attempts + 1):
         try:
             response = http.get(
-                LRCLIB_API_URL,
+                url,
                 params=params,
                 headers=headers,
                 timeout=timeout,
@@ -231,6 +233,43 @@ def _lrclib_search(http, params: dict, headers: dict, *,
             continue
         return response
     raise RuntimeError("LRCLIB: цикл повторов завершился без ответа")  # pragma: no cover
+
+
+def _lrclib_get_record(http, title: str, artist: str, duration: float,
+                       headers: dict) -> LrclibRecord | None:
+    """Быстрый путь: /api/get по названию+артисту+длительности (одна запись).
+
+    Ответ маленький и приходит стабильно; тяжёлый /api/search (много записей
+    с текстами) периодически зависает на середине отдачи. Любая неудача или
+    404 здесь означают «попробовать обычный поиск».
+    """
+    params = {
+        "track_name": title,
+        "artist_name": artist,
+        "duration": round(float(duration), 2),
+    }
+    try:
+        response = _lrclib_request(
+            http, LRCLIB_GET_URL, params, headers,
+            attempts=1, timeout=LRCLIB_GET_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        log.warning("LRCLIB /api/get не ответил (%s), ищу через /api/search", exc)
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or not payload.get("id"):
+        return None
+    record = parse_lrclib_record(payload)
+    if record.instrumental:
+        return None
+    if not (record.plain_lyrics.strip() or record.synced_lyrics.strip()):
+        return None
+    return record
 
 
 @dataclass(frozen=True)
@@ -320,6 +359,11 @@ def fetch_lrclib(
     http = session or requests.Session()
     headers = {"User-Agent": LRCLIB_USER_AGENT}
 
+    if artist and duration is not None:
+        direct = _lrclib_get_record(http, title, artist, duration, headers)
+        if direct is not None:
+            return direct
+
     searches: list[tuple[dict, int, float]] = []
     if artist:
         searches.append(
@@ -346,8 +390,9 @@ def fetch_lrclib(
     for index, (params, attempts, timeout) in enumerate(searches):
         is_last = index == len(searches) - 1
         try:
-            response = _lrclib_search(
-                http, params, headers, attempts=attempts, timeout=timeout
+            response = _lrclib_request(
+                http, LRCLIB_API_URL, params, headers,
+                attempts=attempts, timeout=timeout,
             )
         except requests.RequestException as exc:
             error = LyricsNotFoundError(

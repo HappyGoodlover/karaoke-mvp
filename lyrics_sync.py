@@ -333,8 +333,14 @@ def fetch_lrclib(
                 ({"track_name": title}, LRCLIB_ATTEMPTS, LRCLIB_TIMEOUT)
             )
 
-    hint_network = "проверьте сеть или передайте --lyrics путь/к/тексту.txt"
-    hint_later = "попробуйте позже или передайте --lyrics путь/к/тексту.txt"
+    hint_network = (
+        "проверьте сеть и повторите запуск или укажите свой текст "
+        "(--lyrics файл / «Свои материалы» в приложении)"
+    )
+    hint_later = (
+        "попробуйте позже или укажите свой текст "
+        "(--lyrics файл / «Свои материалы» в приложении)"
+    )
     last_error: LyricsNotFoundError | None = None
 
     for index, (params, attempts, timeout) in enumerate(searches):
@@ -389,7 +395,10 @@ def fetch_lrclib(
         last_error = LyricsNotFoundError(
             "текст",
             f"LRCLIB не нашёл «{title}»",
-            hint="уточните название/артиста или передайте --lyrics путь/к/тексту.txt",
+            hint=(
+                "уточните название/артиста или укажите свой текст "
+                "(--lyrics файл / «Свои материалы» в приложении)"
+            ),
         )
 
     assert last_error is not None

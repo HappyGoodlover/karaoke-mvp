@@ -144,6 +144,24 @@ def _is_valid_candidate(entry: dict) -> bool:
     return entry.get("_type") in _VALID_ENTRY_TYPES
 
 
+def _title_similarity(raw_title: str, title: str) -> float:
+    """Сходство названия кандидата с искомым (без учёта регистра).
+
+    Если все слова запроса есть в названии кандидата (например,
+    «Мельница - Дороги» для «Дороги») — это точное попадание, 100:
+    обычный token_set_ratio занижает такие названия из-за лишних слов.
+    """
+    cleaned = clean_title(raw_title).casefold()
+    wanted = title.casefold().strip()
+    base = float(fuzz.token_set_ratio(cleaned, wanted))
+    wanted_tokens = re.findall(r"\w+", wanted)
+    if wanted_tokens:
+        candidate_tokens = set(re.findall(r"\w+", cleaned))
+        if all(token in candidate_tokens for token in wanted_tokens):
+            return 100.0
+    return base
+
+
 def score_candidate(
     entry: dict,
     title: str,
@@ -155,7 +173,7 @@ def score_candidate(
         return None
 
     raw_title = str(entry.get("title") or "")
-    score = float(fuzz.token_set_ratio(clean_title(raw_title), title))
+    score = _title_similarity(raw_title, title)
 
     uploader = str(entry.get("uploader") or "")
     channel = str(entry.get("channel") or "")
@@ -163,7 +181,9 @@ def score_candidate(
     if artist:
         counterpart = uploader or channel
         if counterpart:
-            score += 0.5 * fuzz.token_set_ratio(artist, counterpart)
+            score += 0.5 * fuzz.token_set_ratio(
+                artist.casefold(), counterpart.casefold()
+            )
 
     if (
         uploader.strip().casefold().endswith(_TOPIC_SUFFIX)

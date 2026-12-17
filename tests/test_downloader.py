@@ -35,6 +35,23 @@ def test_pick_best_candidate_empty_list():
     with pytest.raises(DownloadError):
         pick_best_candidate([], "Группа крови", "Кино")
 
+def test_prefers_right_song_over_other_song_by_same_artist():
+    entries = [
+        entry("Дорога сна", 193, "Мельница"),
+        entry("Мельница - Дороги (Official Video)", 196, "Мельница"),
+        entry("Мельница - Дороги (Ангелофрения. Аудио)", 188, "Navigator Records"),
+        entry("Мельница - Дороги (LIVE @ Авторадио)", 193, "Авторадио"),
+    ]
+    best = pick_best_candidate(entries, "дороги", "мельница")
+    assert best["title"] == "Мельница - Дороги (Official Video)"
+
+def test_title_match_is_case_insensitive_and_allows_extra_words():
+    entries = [
+        entry("Дорога сна", 193, "Мельница"),
+        entry("МЕЛЬНИЦА - ДОРОГИ", 193, "МЕЛЬНИЦА"),
+    ]
+    assert pick_best_candidate(entries, "дороги", "мельница")["title"] == "МЕЛЬНИЦА - ДОРОГИ"
+
 def test_local_track_reads_tags_fallback_and_duration(tmp_path):
     src = tmp_path / "Кино - Группа крови.wav"
     with wave.open(str(src), "wb") as f:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -10,8 +11,18 @@ import threading
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QIcon, QPixmap
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QConicalGradient,
+    QFont,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -24,20 +35,27 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from launcher import AUDIO_EXTENSIONS, GENRE_CHOICES, LYRICS_EXTENSIONS, build_argv
+from launcher import AUDIO_EXTENSIONS, LYRICS_EXTENSIONS, build_argv
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 ASSETS_DIR = PROJECT_ROOT / "assets"
 WINDOW_TITLE = "Караоке"
 
 STAGE_LABELS: tuple[str, ...] = ("Аудио", "Текст", "Вокал", "Тайминги", "Фон", "Видео")
+STAGE_STATUS: tuple[str, ...] = (
+    "Скачиваю аудио…",
+    "Ищу текст песни…",
+    "Отделяю вокал…",
+    "Синхронизирую текст…",
+    "Готовлю фоны…",
+    "Собираю видео…",
+)
 
 _STAGE_RE = re.compile(r"\[(\d)/6\]")
 _PERCENT_RE = re.compile(r"frame_index:\s*(\d{1,3})%")
@@ -120,6 +138,196 @@ class LogStream:
         clean = re.sub(r"^\d{2}:\d{2}:\d{2}\s+[A-Z]+\s+", "", clean)
         if self._on_line is not None:
             self._on_line(clean)
+
+
+class OrbWidget(QWidget):
+    """Светящаяся сфера-индикатор работы в духе Джарвиса (рисуется QPainter)."""
+
+    _PALETTES = {
+        "idle": ("#8B5CF6", "#EC4899", "#F97316"),
+        "running": ("#8B5CF6", "#EC4899", "#F97316"),
+        "done": ("#059669", "#34D399", "#A7F3D0"),
+        "error": ("#BE123C", "#FB7185", "#FDA4AF"),
+    }
+    _SPEEDS = {"idle": 0.020, "running": 0.062, "done": 0.022, "error": 0.012}
+
+    def __init__(self, parent=None, diameter: int = 116):
+        super().__init__(parent)
+        self._diameter = diameter
+        self._margin = 26
+        self.setFixedSize(diameter + self._margin * 2, diameter + self._margin * 2)
+        self._state = "idle"
+        self._progress = 0
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def progress(self) -> int:
+        return self._progress
+
+    def set_state(self, state: str) -> None:
+        if state in self._PALETTES:
+            self._state = state
+            self.update()
+
+    def set_progress(self, value: int) -> None:
+        self._progress = max(0, min(100, int(value)))
+        self.update()
+
+    def reset(self) -> None:
+        self._state = "idle"
+        self._progress = 0
+        self.update()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + self._SPEEDS[self._state]) % (2 * math.pi)
+        self.update()
+
+    def hideEvent(self, event):  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):  # noqa: N802
+        if not self._timer.isActive():
+            self._timer.start()
+        super().showEvent(event)
+
+    @staticmethod
+    def _color(hex_value: str, alpha: int = 255) -> QColor:
+        color = QColor(hex_value)
+        color.setAlpha(alpha)
+        return color
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        radius = self._diameter / 2.0
+        c1, c2, c3 = self._PALETTES[self._state]
+        phase = self._phase
+        boost = 1.0 if self._state == "running" else 0.0
+        pulse = 0.5 + 0.5 * math.sin(phase * 1.6)
+
+        # Мягкое внешнее свечение.
+        glow_radius = radius * (1.70 + 0.05 * pulse + 0.06 * boost)
+        glow = QRadialGradient(cx, cy, glow_radius)
+        glow.setColorAt(0.0, self._color(c2, int(110 + 35 * boost)))
+        glow.setColorAt(0.45, self._color(c1, 52))
+        glow.setColorAt(1.0, self._color(c1, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(glow)
+        painter.drawEllipse(
+            QRectF(cx - glow_radius, cy - glow_radius,
+                   glow_radius * 2, glow_radius * 2)
+        )
+
+        # Пульсирующие ореолы-кольца.
+        for ring_scale, alpha in ((1.24, 70), (1.38, 36)):
+            ring_r = radius * ring_scale + math.sin(phase * 2.0) * 2.5
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(self._color(c2, int(alpha * (0.65 + 0.35 * pulse))), 1.4))
+            painter.drawEllipse(
+                QRectF(cx - ring_r, cy - ring_r, ring_r * 2, ring_r * 2)
+            )
+
+        # Вращающиеся орбиты с дугами и светящимися точками.
+        orbit_r = radius * 1.15
+        orbit_rect = QRectF(cx - orbit_r, cy - orbit_r, orbit_r * 2, orbit_r * 2)
+        span = math.radians(58)
+        for index in range(3):
+            start = phase * (1.35 + index * 0.45) + index * (2 * math.pi / 3)
+            pen = QPen(self._color(c3 if index == 0 else c2, 195 - index * 45), 2.2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            theta_start_deg = -math.degrees(start + span)
+            painter.drawArc(orbit_rect, int(theta_start_deg * 16), int(58 * 16))
+            end = start + span
+            dot_x = cx + orbit_r * math.cos(end)
+            dot_y = cy + orbit_r * math.sin(end)
+            dot_r = 3.2 if index == 0 else 2.1
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._color("#FFFFFF", 220 if index == 0 else 140))
+            painter.drawEllipse(
+                QRectF(dot_x - dot_r, dot_y - dot_r, dot_r * 2, dot_r * 2)
+            )
+
+        # Тело сферы: объёмный градиент со светлым бликом.
+        orb_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
+        body = QRadialGradient(
+            cx - radius * 0.30, cy - radius * 0.34, radius * 1.55,
+            cx - radius * 0.30, cy - radius * 0.34,
+        )
+        body.setColorAt(0.0, QColor(255, 255, 255, 245))
+        body.setColorAt(0.16, self._color("#F5D0FE", 235))
+        body.setColorAt(0.44, self._color(c2, 255))
+        body.setColorAt(0.74, self._color(c1, 255))
+        body.setColorAt(0.93, self._color("#1E1B4B", 255))
+        body.setColorAt(1.0, self._color("#0B0A16", 255))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(body)
+        painter.drawEllipse(orb_rect)
+
+        # Внутренние «плазменные» дуги, обрезанные по сфере.
+        painter.save()
+        clip = QPainterPath()
+        clip.addEllipse(orb_rect)
+        painter.setClipPath(clip)
+        painter.translate(cx, cy)
+        painter.rotate(math.degrees(phase * 0.9))
+        inner = radius * 0.66
+        for index, color in enumerate((c3, c2)):
+            pen = QPen(self._color(color, 72 if index == 0 else 56), radius * 0.17)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawArc(
+                QRectF(-inner, -inner * 0.8, inner * 2, inner * 1.6),
+                (index * 130) * 16, 125 * 16,
+            )
+        painter.restore()
+
+        # Кромка и блик.
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(self._color("#FFFFFF", 90), 1.4))
+        painter.drawEllipse(orb_rect.adjusted(0.7, 0.7, -0.7, -0.7))
+        highlight = QRadialGradient(
+            cx - radius * 0.34, cy - radius * 0.42, radius * 0.58
+        )
+        highlight.setColorAt(0.0, QColor(255, 255, 255, 145))
+        highlight.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(highlight)
+        painter.drawEllipse(
+            QRectF(cx - radius * 0.72, cy - radius * 0.80,
+                   radius * 0.96, radius * 0.64)
+        )
+
+        # Кольцо прогресса вокруг сферы.
+        if self._state != "idle" or self._progress > 0:
+            ring_r = radius + 10
+            ring_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2, ring_r * 2)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(self._color("#2E2848", 255), 3.0))
+            painter.drawEllipse(ring_rect)
+            if self._progress > 0:
+                gradient = QConicalGradient(cx, cy, 90)
+                gradient.setColorAt(0.0, self._color(c1, 255))
+                gradient.setColorAt(0.5, self._color(c2, 255))
+                gradient.setColorAt(1.0, self._color(c3, 255))
+                pen = QPen(gradient, 3.2)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.drawArc(
+                    ring_rect, 90 * 16, -int(round(3.6 * self._progress * 16))
+                )
 
 
 class _NullWriter:
@@ -239,6 +447,7 @@ QFrame#resultCard { background: #17202B; border: 1px solid #1F6F55; border-radiu
 QLabel#resultTitle { color: #6EE7B7; font-size: 14px; font-weight: 700; }
 QLabel#resultPath { color: #D1FAE5; font-size: 12px; }
 QLabel#formHint { color: #7A7396; font-size: 11px; }
+QLabel#status { color: #F5F3FF; font-size: 14px; font-weight: 600; }
 """
 
 
@@ -258,7 +467,6 @@ class KaraokeWindow(QMainWindow):
         self._result_path: Path | None = None
         self.lyrics_path: Path | None = None
         self.audio_path: Path | None = None
-        self.genre_buttons: dict[str, QPushButton] = {}
         self.resolution_buttons: dict[str, QPushButton] = {}
 
         self.setWindowTitle(WINDOW_TITLE)
@@ -326,30 +534,22 @@ class KaraokeWindow(QMainWindow):
         layout.setContentsMargins(22, 20, 22, 22)
         layout.setSpacing(10)
 
+        caption = QLabel("СОЗДАТЬ ВИДЕО")
+        caption.setProperty("role", "cardTitle")
+        layout.addWidget(caption)
+        layout.addSpacing(2)
+
         layout.addWidget(self._field_label("ПЕСНЯ"))
         self.song_edit = QLineEdit()
         self.song_edit.setPlaceholderText("Например: Кино - Группа крови")
+        self.song_edit.setClearButtonEnabled(True)
         layout.addWidget(self.song_edit)
+        song_hint = QLabel("Укажите «Исполнитель - Название» — так поиск точнее.")
+        song_hint.setObjectName("formHint")
+        song_hint.setWordWrap(True)
+        layout.addWidget(song_hint)
 
-        layout.addSpacing(4)
-        layout.addWidget(self._field_label("ЖАНР"))
-        genre_grid = QGridLayout()
-        genre_grid.setHorizontalSpacing(8)
-        genre_grid.setVerticalSpacing(8)
-        self.genre_group = QButtonGroup(self)
-        self.genre_group.setExclusive(True)
-        for index, genre in enumerate(GENRE_CHOICES):
-            button = QPushButton(genre)
-            button.setObjectName("chip")
-            button.setCheckable(True)
-            self.genre_group.addButton(button)
-            if genre == "pop":
-                button.setChecked(True)
-            self.genre_buttons[genre] = button
-            genre_grid.addWidget(button, index // 4, index % 4)
-        layout.addLayout(genre_grid)
-
-        layout.addSpacing(4)
+        layout.addSpacing(6)
         row = QHBoxLayout()
         row.setSpacing(14)
         language_box = QVBoxLayout()
@@ -460,6 +660,14 @@ class KaraokeWindow(QMainWindow):
         caption.setProperty("role", "cardTitle")
         layout.addWidget(caption)
 
+        self.orb = OrbWidget(self, diameter=116)
+        layout.addWidget(self.orb, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.status_label = QLabel("Готово к запуску")
+        self.status_label.setObjectName("status")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
         stages_grid = QGridLayout()
         stages_grid.setHorizontalSpacing(8)
         stages_grid.setVerticalSpacing(6)
@@ -471,13 +679,6 @@ class KaraokeWindow(QMainWindow):
             self.stage_labels.append(label)
             stages_grid.addWidget(label, index // 3, index % 3)
         layout.addLayout(stages_grid)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(8)
-        layout.addWidget(self.progress_bar)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("log")
@@ -559,16 +760,13 @@ class KaraokeWindow(QMainWindow):
         self.audio_edit.clear()
 
     def _collect_argv(self) -> list[str]:
-        genre = next(
-            name for name, button in self.genre_buttons.items() if button.isChecked()
-        )
         resolution = next(
             name for name, button in self.resolution_buttons.items()
             if button.isChecked()
         )
         language = self.lang_combo.currentData()
         return build_argv(
-            self.song_edit.text().strip(), genre, language, resolution,
+            self.song_edit.text().strip(), "pop", language, resolution,
             self.lyrics_path, self.audio_path,
         )
 
@@ -597,7 +795,9 @@ class KaraokeWindow(QMainWindow):
         self.result_card.setVisible(False)
         self._result_path = None
         self.log_view.clear()
-        self.progress_bar.setValue(0)
+        self.orb.set_state("running")
+        self.orb.set_progress(0)
+        self.status_label.setText("Подготовка…")
         for index in range(len(STAGE_LABELS)):
             self._set_stage(index, "pending")
 
@@ -644,16 +844,19 @@ class KaraokeWindow(QMainWindow):
                 if self._stage_states[earlier] != "done":
                     self._set_stage(earlier, "done")
             self._set_stage(index, "active")
-            self.progress_bar.setValue(
-                max(self.progress_bar.value(), index * 16)
+            self.orb.set_state("running")
+            self.orb.set_progress(max(self.orb.progress, index * 16))
+            self.status_label.setText(
+                f"Этап {index + 1} из {len(STAGE_LABELS)} · {STAGE_STATUS[index]}"
             )
 
     def _on_render_progress(self, percent: int) -> None:
         if not self._running:
             return
         if self._stage_states[-1] == "active":
-            value = min(99, 83 + int(percent * 0.16))
-            self.progress_bar.setValue(max(self.progress_bar.value(), value))
+            value = min(99, 80 + int(percent * 0.19))
+            self.orb.set_progress(max(self.orb.progress, value))
+            self.status_label.setText(f"Собираю видео… {percent}%")
 
     def _on_finished(self, code: int, path) -> None:
         self._running = False
@@ -661,7 +864,9 @@ class KaraokeWindow(QMainWindow):
         if code == 0 and path is not None:
             for index in range(len(STAGE_LABELS)):
                 self._set_stage(index, "done")
-            self.progress_bar.setValue(100)
+            self.orb.set_state("done")
+            self.orb.set_progress(100)
+            self.status_label.setText("Готово!")
             self._result_path = Path(path)
             self.result_path_label.setText(str(path))
             self.result_path_label.setToolTip(str(path))
@@ -672,6 +877,8 @@ class KaraokeWindow(QMainWindow):
             if state == "active":
                 self._set_stage(index, "error")
                 break
+        self.orb.set_state("error")
+        self.status_label.setText("Ошибка — подробности в логе")
         if not self.error_label.text().strip():
             self._show_error("Не удалось создать видео. Подробности — в логе.")
         self.result_card.setVisible(False)
@@ -683,6 +890,8 @@ class KaraokeWindow(QMainWindow):
             if state == "active":
                 self._set_stage(index, "error")
                 break
+        self.orb.set_state("error")
+        self.status_label.setText("Ошибка — подробности в логе")
         self._show_error(f"Непредвиденная ошибка: {message}")
         self.result_card.setVisible(False)
 

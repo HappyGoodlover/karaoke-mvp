@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import logging
 import math
 import struct
 import wave
@@ -242,3 +243,28 @@ def test_collapsed_cached_lrc_is_realigned(tmp_path, pipeline):
     run(settings)
     assert counts["align"] == 2
     assert counts["build"] == 1
+
+
+def test_pipeline_logs_stage_markers(tmp_path, pipeline):
+    settings, _counts = pipeline
+    messages = []
+
+    class Collector(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    handler = Collector()
+    karaoke_logger = logging.getLogger("karaoke")
+    karaoke_logger.addHandler(handler)
+    try:
+        run(settings)
+        text = "\n".join(messages)
+        for number in range(1, 7):
+            assert f"[{number}/6]" in text
+        messages.clear()
+        run(settings)
+        text = "\n".join(messages)
+        for number in range(1, 7):
+            assert f"[{number}/6]" in text
+    finally:
+        karaoke_logger.removeHandler(handler)

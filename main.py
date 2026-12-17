@@ -250,6 +250,7 @@ def run(settings: Settings) -> Path:
     })
 
     # 1/6 download
+    logger.info("[1/6] Аудио: поиск или скачивание")
     source = _find_source(song_dir)
     fresh = False
     if settings.audio_path:
@@ -324,6 +325,7 @@ def run(settings: Settings) -> Path:
     save_json(song_dir / "meta.json", meta)
 
     # 2/6 lyrics
+    logger.info("[2/6] Текст песни")
     lyrics_txt = song_dir / "lyrics.txt"
     existing_text = (
         lyrics_txt.read_text(encoding="utf-8", errors="replace")
@@ -361,6 +363,7 @@ def run(settings: Settings) -> Path:
     save_json(song_dir / "meta.json", meta)
 
     # 3/6 separate
+    logger.info("[3/6] Отделение вокала (Demucs)")
     vocals = song_dir / "vocals.wav"
     instrumental = song_dir / "instrumental.wav"
     if not (_valid_source(vocals) and _valid_source(instrumental)):
@@ -380,6 +383,7 @@ def run(settings: Settings) -> Path:
     device = meta.get("device") or resolve_device(settings.device)
 
     # 4/6 align
+    logger.info("[4/6] Синхронизация текста (autolrc)")
     a_key = align_key(
         lang, settings.whisper_model, device, True, lyrics_txt, vocals
     )
@@ -410,9 +414,11 @@ def run(settings: Settings) -> Path:
         logger.info("[кэш] использую тайминги")
 
     # 5/6 backgrounds
+    logger.info("[5/6] Жанровые фоны")
     backgrounds = ensure_backgrounds(settings, logger)
 
     # 6/6 render
+    logger.info("[6/6] Сборка видео (MoviePy)")
     r_key = render_key(
         settings.genre,
         settings.resolution,

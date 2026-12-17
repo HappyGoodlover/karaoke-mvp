@@ -12,4 +12,5 @@ python-slugify>=8.0
 mutagen>=1.47
 python-dotenv>=1.0
 imageio-ffmpeg>=0.6
+PySide6-Essentials>=6.8
 pytest>=8

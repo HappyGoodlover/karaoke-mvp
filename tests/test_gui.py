@@ -193,6 +193,9 @@ def test_preview_rendered(window, qapp):
         "[4/6] Синхронизация текста (autolrc)",
     ):
         window._on_log_line(line)
+    window.orb._timer.stop()
+    window.orb._phase = 0.45
+    window.orb.update()
     qapp.processEvents()
     target = Path(__file__).resolve().parents[1] / "docs" / "app-preview.png"
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -472,20 +472,26 @@ def run(settings: Settings) -> Path:
     return out
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Точка входа CLI: 0 — успех, 1 — ошибка пайплайна, 130 — Ctrl+C."""
+def execute(argv: list[str] | None = None) -> tuple[int, Path | None]:
+    """Разобрать аргументы и выполнить пайплайн: (код возврата, путь к MP4)."""
     try:
         settings = parse_settings(argv)
-        run(settings)
-        return 0
+        output = run(settings)
+        return 0, output
     except KaraokeError as exc:
         print(f"ОШИБКА [{exc.stage}]: {exc.message}", file=sys.stderr)
         if exc.hint:
             print(f"Подсказка: {exc.hint}", file=sys.stderr)
-        return 1
+        return 1, None
     except KeyboardInterrupt:
         print("Прервано пользователем", file=sys.stderr)
-        return 130
+        return 130, None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Точка входа CLI: 0 — успех, 1 — ошибка пайплайна, 130 — Ctrl+C."""
+    code, _output = execute(argv)
+    return code
 
 
 if __name__ == "__main__":

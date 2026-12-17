@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -189,8 +190,47 @@ def strip_lrc_tags(text: str) -> str:
 
 LRCLIB_API_URL = "https://lrclib.net/api/search"
 LRCLIB_TIMEOUT = 20
+LRCLIB_Q_TIMEOUT = 8
+LRCLIB_ATTEMPTS = 3
+LRCLIB_BACKOFF_SECONDS = 1.0
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+log = logging.getLogger("karaoke")
 # Допуск совпадения длительности записи с длительностью аудио.
 LRCLIB_DURATION_TOLERANCE = 10.0
+
+
+def _lrclib_search(http, params: dict, headers: dict, *,
+                   attempts: int = LRCLIB_ATTEMPTS,
+                   timeout: float = LRCLIB_TIMEOUT):
+    """GET к LRCLIB с повторами при сетевых сбоях и временных 5xx/429."""
+    for attempt in range(1, attempts + 1):
+        try:
+            response = http.get(
+                LRCLIB_API_URL,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            if attempt >= attempts:
+                raise
+            delay = LRCLIB_BACKOFF_SECONDS * attempt
+            log.warning(
+                "LRCLIB: сбой сети (%s), повтор %d/%d через %.0f с",
+                exc, attempt + 1, attempts, delay,
+            )
+            time.sleep(delay)
+            continue
+        if response.status_code in _RETRYABLE_STATUSES and attempt < attempts:
+            delay = LRCLIB_BACKOFF_SECONDS * attempt
+            log.warning(
+                "LRCLIB: HTTP %s, повтор %d/%d через %.0f с",
+                response.status_code, attempt + 1, attempts, delay,
+            )
+            time.sleep(delay)
+            continue
+        return response
+    raise RuntimeError("LRCLIB: цикл повторов завершился без ответа")  # pragma: no cover
 
 
 @dataclass(frozen=True)
@@ -273,57 +313,87 @@ def fetch_lrclib(
 ) -> LrclibRecord:
     """Найти запись песни в LRCLIB и вернуть лучшую (или `LyricsNotFoundError`).
 
-    С ``artist`` ищем по паре ``track_name``+``artist_name``, без него — по
-    свободному ``q``; ответ выбирается `pick_lrclib_record`.
+    С ``artist`` ищем по паре ``track_name``+``artist_name``; без него — по
+    свободному ``q``, а если он не дал результата или завис — запасной запрос
+    по ``track_name``. Сетевые сбои и временные 5xx/429 повторяются с паузой.
     """
     http = session or requests.Session()
-    params = (
-        {"track_name": title, "artist_name": artist}
-        if artist
-        else {"q": title}
-    )
     headers = {"User-Agent": LRCLIB_USER_AGENT}
 
-    try:
-        response = http.get(
-            LRCLIB_API_URL,
-            params=params,
-            headers=headers,
-            timeout=LRCLIB_TIMEOUT,
+    searches: list[tuple[dict, int, float]] = []
+    if artist:
+        searches.append(
+            ({"track_name": title, "artist_name": artist},
+             LRCLIB_ATTEMPTS, LRCLIB_TIMEOUT)
         )
-    except requests.RequestException as exc:
-        raise LyricsNotFoundError(
-            "текст",
-            f"не удалось обратиться к LRCLIB: {exc}",
-            hint="проверьте сеть или передайте --lyrics путь/к/тексту.txt",
-        ) from exc
+    else:
+        searches.append(({"q": title}, 1, LRCLIB_Q_TIMEOUT))
+        if title.strip():
+            searches.append(
+                ({"track_name": title}, LRCLIB_ATTEMPTS, LRCLIB_TIMEOUT)
+            )
 
-    if response.status_code != 200:
-        raise LyricsNotFoundError(
-            "текст",
-            f"LRCLIB ответил кодом {response.status_code}",
-            hint="попробуйте позже или передайте --lyrics путь/к/тексту.txt",
-        )
+    hint_network = "проверьте сеть или передайте --lyrics путь/к/тексту.txt"
+    hint_later = "попробуйте позже или передайте --lyrics путь/к/тексту.txt"
+    last_error: LyricsNotFoundError | None = None
 
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise LyricsNotFoundError(
-            "текст",
-            "LRCLIB вернул некорректный ответ",
-            hint="попробуйте позже или передайте --lyrics путь/к/тексту.txt",
-        ) from exc
+    for index, (params, attempts, timeout) in enumerate(searches):
+        is_last = index == len(searches) - 1
+        try:
+            response = _lrclib_search(
+                http, params, headers, attempts=attempts, timeout=timeout
+            )
+        except requests.RequestException as exc:
+            error = LyricsNotFoundError(
+                "текст",
+                f"не удалось обратиться к LRCLIB: {exc}",
+                hint=hint_network,
+            )
+            if is_last:
+                raise error from exc
+            log.warning(
+                "LRCLIB: запрос %s не удался (%s), пробую иначе", params, exc
+            )
+            last_error = error
+            continue
 
-    raw_records = payload if isinstance(payload, list) else []
-    records = [parse_lrclib_record(item) for item in raw_records]
-    record = pick_lrclib_record(records, duration, title, artist)
-    if record is None:
-        raise LyricsNotFoundError(
+        if response.status_code != 200:
+            error = LyricsNotFoundError(
+                "текст",
+                f"LRCLIB ответил кодом {response.status_code}",
+                hint=hint_later,
+            )
+            if is_last:
+                raise error
+            last_error = error
+            continue
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            error = LyricsNotFoundError(
+                "текст",
+                "LRCLIB вернул некорректный ответ",
+                hint=hint_later,
+            )
+            if is_last:
+                raise error from exc
+            last_error = error
+            continue
+
+        raw_records = payload if isinstance(payload, list) else []
+        records = [parse_lrclib_record(item) for item in raw_records]
+        record = pick_lrclib_record(records, duration, title, artist)
+        if record is not None:
+            return record
+        last_error = LyricsNotFoundError(
             "текст",
             f"LRCLIB не нашёл «{title}»",
             hint="уточните название/артиста или передайте --lyrics путь/к/тексту.txt",
         )
-    return record
+
+    assert last_error is not None
+    raise last_error
 
 
 @dataclass

@@ -97,16 +97,118 @@ class BrokenSession:
         raise requests.ConnectionError("connection refused")
 
 
-def test_fetch_network_error_raises_lyrics_not_found():
+def test_fetch_network_error_raises_lyrics_not_found(monkeypatch):
+    monkeypatch.setattr("lyrics_sync.time.sleep", lambda _seconds: None)
     with pytest.raises(LyricsNotFoundError) as exc_info:
         fetch_lrclib("Группа крови", "Кино", 200, session=BrokenSession())
     assert exc_info.value.stage == "текст"
 
 
-def test_fetch_non_200_raises_lyrics_not_found():
+def test_fetch_non_200_raises_lyrics_not_found(monkeypatch):
+    monkeypatch.setattr("lyrics_sync.time.sleep", lambda _seconds: None)
     with pytest.raises(LyricsNotFoundError) as exc_info:
         fetch_lrclib("Группа крови", "Кино", 200, session=StubSession(ErrorResponse()))
     assert "LRCLIB ответил кодом 500" in exc_info.value.message
+
+
+class StatusResponse:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+    def json(self):
+        return {"message": "temporary"}
+
+
+class FlakySession:
+    """Первые ошибки — исключение/статус, затем валидный ответ со списком записей."""
+
+    def __init__(self, failures):
+        self.failures = list(failures)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.failures:
+            failure = self.failures.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            if isinstance(failure, int):
+                return StatusResponse(failure)
+            return FakeResponse(failure)
+        return FakeResponse([{
+            "id": 7, "trackName": "Группа крови", "artistName": "Кино",
+            "duration": 200, "plainLyrics": "Текст", "syncedLyrics": "",
+            "instrumental": False,
+        }])
+
+
+class ParamSession:
+    """Отвечает по-разному на q-запрос и на запрос по track_name."""
+
+    def __init__(self, q_behavior, track_behavior):
+        self.q_behavior = q_behavior
+        self.track_behavior = track_behavior
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(kwargs["params"])
+        params = kwargs["params"]
+        behavior = self.track_behavior if "track_name" in params else self.q_behavior
+        if isinstance(behavior, Exception):
+            raise behavior
+        return FakeResponse(behavior)
+
+
+def _valid_record():
+    return {
+        "id": 7, "trackName": "Группа крови", "artistName": "Кино",
+        "duration": 200, "plainLyrics": "Текст", "syncedLyrics": "",
+        "instrumental": False,
+    }
+
+
+def test_fetch_retries_after_transient_timeout(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("lyrics_sync.time.sleep", sleeps.append)
+    session = FlakySession([requests.Timeout("read timed out")])
+    result = fetch_lrclib("Группа крови", "Кино", 200, session=session)
+    assert result.id == 7
+    assert len(session.calls) == 2
+    assert sleeps == [1.0]
+
+
+def test_fetch_retries_5xx_then_succeeds(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("lyrics_sync.time.sleep", sleeps.append)
+    session = FlakySession([503])
+    result = fetch_lrclib("Группа крови", "Кино", 200, session=session)
+    assert result.id == 7
+    assert len(session.calls) == 2
+    assert sleeps == [1.0]
+
+
+def test_fetch_without_artist_falls_back_to_track_name(monkeypatch):
+    monkeypatch.setattr("lyrics_sync.time.sleep", lambda _seconds: None)
+    session = ParamSession([], [_valid_record()])
+    result = fetch_lrclib("Группа крови", None, 200, session=session)
+    assert result.id == 7
+    assert session.calls == [
+        {"q": "Группа крови"},
+        {"track_name": "Группа крови"},
+    ]
+
+
+def test_fetch_without_artist_q_timeout_falls_back(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("lyrics_sync.time.sleep", sleeps.append)
+    session = ParamSession(requests.Timeout("read timed out"), [_valid_record()])
+    result = fetch_lrclib("Группа крови", None, 200, session=session)
+    assert result.id == 7
+    assert session.calls == [
+        {"q": "Группа крови"},
+        {"track_name": "Группа крови"},
+    ]
+    assert sleeps == []
 
 
 def test_fetch_invalid_json_raises_lyrics_not_found():

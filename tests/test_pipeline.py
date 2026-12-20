@@ -268,3 +268,55 @@ def test_pipeline_logs_stage_markers(tmp_path, pipeline):
             assert f"[{number}/6]" in text
     finally:
         karaoke_logger.removeHandler(handler)
+
+
+def test_fallback_transcription_when_no_lyrics(tmp_path, pipeline, monkeypatch):
+    from lyrics.transcribe import TranscriptionResult
+    from utils import LyricsNotFoundError
+
+    settings, counts = pipeline
+
+    def no_lyrics(settings, track, song_dir, session=None):
+        raise LyricsNotFoundError("текст", "LRCLIB не нашёл «x»")
+
+    monkeypatch.setattr("main.ensure_reference_lyrics", no_lyrics)
+
+    def fake_transcribe(audio, *, model_name, device, language=None,
+                        title=None, artist=None):
+        assert Path(audio).name == "vocals.wav"
+        return TranscriptionResult(
+            text="Привет\nВторой",
+            lrc="[00:00.10]<00:00.10>Привет\n[00:00.50]<00:00.50>Второй\n",
+            language="ru",
+        )
+
+    monkeypatch.setattr("main.transcribe_audio", fake_transcribe)
+    out = run(settings)
+    assert out.is_file()
+    assert counts["lyrics"] == 0 and counts["align"] == 0 and counts["build"] == 1
+    song_dir = song_cache_dir(settings)
+    assert (song_dir / "lyrics.txt").read_text(encoding="utf-8").strip() == "Привет\nВторой"
+    assert (song_dir / "lyrics.lrc").exists()
+    meta = json.loads((song_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta.get("lang") == "ru" and meta.get("align_key")
+    source = json.loads((song_dir / "lyrics_source.json").read_text(encoding="utf-8"))
+    assert source["source"] == "transcribe"
+
+    second = run(settings)
+    assert second == out
+    assert counts["align"] == 0 and counts["build"] == 1
+
+
+def test_no_fallback_transcribe_keeps_error(tmp_path, pipeline, monkeypatch):
+    from utils import LyricsNotFoundError
+
+    settings, counts = pipeline
+
+    def no_lyrics(settings, track, song_dir, session=None):
+        raise LyricsNotFoundError("текст", "LRCLIB не нашёл «x»")
+
+    monkeypatch.setattr("main.ensure_reference_lyrics", no_lyrics)
+    settings = dataclasses.replace(settings, fallback_transcribe=False)
+    with pytest.raises(LyricsNotFoundError):
+        run(settings)
+    assert counts["separate"] == 0

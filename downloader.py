@@ -20,6 +20,15 @@ from config import Settings
 # здесь оно реэкспортируется, тесты и main.py импортируют его из downloader.
 from utils import DownloadError, KaraokeError, probe_duration
 
+from download.fetcher import download_candidate, normalize_audio
+from ranking import pick_best
+from search.aggregator import search_all
+from search.normalize import (
+    clean_artist_name,
+    clean_title as clean_search_title,
+    strip_artist_prefix,
+)
+
 # Разделители «исполнитель - название»: ASCII-дефис, en dash, em dash.
 _QUERY_SEPARATORS = (" - ", " – ", " — ")
 
@@ -77,6 +86,7 @@ class Track:
     source_path: Path
     video_id: str | None = None
     webpage_url: str | None = None
+    source: str | None = None
 
 
 def split_song_query(song: str, artist: str | None) -> tuple[str | None, str]:
@@ -413,7 +423,7 @@ def _artist_from_entry(entry: dict) -> str | None:
 
 
 def download_track(settings: Settings, song_dir: Path, logger: logging.Logger) -> Track:
-    """Скачать аудио с YouTube или подготовить локальный файл из `settings.audio_path`."""
+    """Скачать аудио (мульти-источник) или подготовить локальный файл из `--audio`."""
     destination_dir = Path(song_dir)
 
     if settings.audio_path is not None:
@@ -423,9 +433,24 @@ def download_track(settings: Settings, song_dir: Path, logger: logging.Logger) -
         )
 
     artist, title = split_song_query(settings.song, settings.artist)
-    query = " ".join(filter(None, [artist, title]))
     destination_dir.mkdir(parents=True, exist_ok=True)
+    sources = tuple(getattr(settings, "sources", ("youtube",)) or ("youtube",))
+    if sources == ("youtube",):
+        # Обратная совместимость: только YouTube — прежний сценарий.
+        return _download_track_youtube(
+            settings, destination_dir, logger, artist, title
+        )
+    return _download_track_multi(
+        settings, destination_dir, logger, artist, title, sources
+    )
 
+
+def _download_track_youtube(
+    settings: Settings, destination_dir: Path, logger: logging.Logger,
+    artist: str | None, title: str,
+) -> Track:
+    """Проверенный сценарий «только YouTube» (yt-dlp ytsearch + fallback)."""
+    query = " ".join(filter(None, [artist, title]))
     candidates = _search_candidates(query, title, artist, logger)
     entry: dict | None = None
     source: Path | None = None
@@ -463,4 +488,77 @@ def download_track(settings: Settings, song_dir: Path, logger: logging.Logger) -
         source_path=source,
         video_id=entry.get("id"),
         webpage_url=entry.get("webpage_url") or entry.get("url"),
+        source="youtube",
+    )
+
+
+def _download_track_multi(
+    settings: Settings, destination_dir: Path, logger: logging.Logger,
+    artist: str | None, title: str, sources: tuple[str, ...],
+) -> Track:
+    """Мульти-источник: параллельный поиск → ранжирование → загрузка."""
+    candidates = search_all(title, artist, sources, logger)
+    if not candidates:
+        raise DownloadError(
+            "скачивание", "не найдено подходящих результатов",
+            hint=_NO_RESULTS_HINT,
+        )
+    best = pick_best(
+        candidates,
+        query_title=title,
+        query_artist=artist,
+        logger=logger,
+        prefer_official=bool(getattr(settings, "prefer_official", False)),
+        explain=bool(getattr(settings, "rank_explain", False)),
+    )
+
+    def resolve_fn(query: str) -> list[dict]:
+        return _search_candidates(query, title, artist, logger)
+
+    def download_fn(entry: dict) -> Path:
+        ytdlp_entry = {
+            "webpage_url": entry.get("download_url") or entry.get("url"),
+            "url": entry.get("url"),
+            "id": entry.get("track_id") or entry.get("id"),
+            "title": entry.get("title"),
+        }
+        return _download_audio(ytdlp_entry, settings, destination_dir, logger)
+
+    raw_source, used_entry = download_candidate(
+        best, settings, destination_dir, logger,
+        resolve_fn=resolve_fn, download_fn=download_fn,
+    )
+    source = normalize_audio(raw_source, destination_dir, logger)
+
+    resolved_artist = (
+        artist
+        or clean_artist_name(best.artist or "")
+        or _artist_from_entry(used_entry)
+        or None
+    )
+    if title:
+        resolved_title = title
+    else:
+        candidate_title = clean_search_title(best.title)
+        resolved_title = (
+            strip_artist_prefix(candidate_title, resolved_artist)
+            or candidate_title
+            or best.title
+        )
+    duration = (
+        best.duration_sec
+        or _entry_duration(used_entry)
+        or probe_duration(source)
+    )
+    track_id = (
+        used_entry.get("track_id") or used_entry.get("id") or best.track_id
+    )
+    return Track(
+        title=resolved_title,
+        artist=resolved_artist,
+        duration=duration,
+        source_path=source,
+        video_id=str(track_id) if track_id is not None else None,
+        webpage_url=used_entry.get("url") or best.url,
+        source=best.source,
     )

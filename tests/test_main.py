@@ -29,3 +29,23 @@ def test_error_is_printed(monkeypatch, capsys):
 def test_keyboard_interrupt(monkeypatch):
     monkeypatch.setattr("main.run", lambda s: (_ for _ in ()).throw(KeyboardInterrupt()))
     assert main(["--song", "x"]) == 130
+
+
+def test_sources_and_new_flags():
+    from search.adapters import DEFAULT_SOURCES
+    from utils import SetupError
+
+    settings = parse_settings(["--song", "x", "--sources", "yt,deezer,ya"])
+    assert settings.sources == ("youtube", "deezer", "yandex")
+    assert settings.fallback_transcribe is True
+    assert settings.prefer_official is False
+
+    full = parse_settings([
+        "--song", "x", "--prefer-official", "--no-fallback-transcribe",
+        "--rank-explain", "--quality", "720p",
+    ])
+    assert full.prefer_official and full.rank_explain
+    assert full.resolution == "720p" and full.fallback_transcribe is False
+    assert parse_settings(["--song", "x"]).sources == DEFAULT_SOURCES
+    with pytest.raises(SetupError):
+        parse_settings(["--song", "x", "--sources", "yt,unknown"])

@@ -79,6 +79,10 @@ class Settings:
     verbose: bool = False
     cache_dir: Path = PROJECT_ROOT / "cache"
     fps: int = 30
+    sources: tuple[str, ...] = ("youtube",)
+    prefer_official: bool = False
+    rank_explain: bool = False
+    fallback_transcribe: bool = True
 
     @property
     def size(self) -> tuple[int, int]:

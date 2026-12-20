@@ -1,7 +1,10 @@
+import logging
 import wave
 import pytest
-from downloader import (DownloadError, clean_title, local_track,
-                        pick_best_candidate, split_song_query)
+from config import Settings
+from downloader import (DownloadError, _download_options, clean_title,
+                        download_track, local_track, pick_best_candidate,
+                        rank_candidates, split_song_query)
 
 def test_split_song_query():
     assert split_song_query("Кино - Группа крови", None) == ("Кино", "Группа крови")
@@ -51,6 +54,81 @@ def test_title_match_is_case_insensitive_and_allows_extra_words():
         entry("МЕЛЬНИЦА - ДОРОГИ", 193, "МЕЛЬНИЦА"),
     ]
     assert pick_best_candidate(entries, "дороги", "мельница")["title"] == "МЕЛЬНИЦА - ДОРОГИ"
+
+def test_rank_candidates_orders_by_score_and_skips_invalid():
+    entries = [
+        entry("short", 20),
+        entry("Дорога сна", 193, "Мельница"),
+        entry("Мельница - Дороги (Official Video)", 196, "Мельница"),
+    ]
+    ranked = rank_candidates(entries, "дороги", "мельница")
+    assert [item["title"] for item in ranked] == [
+        "Мельница - Дороги (Official Video)",
+        "Дорога сна",
+    ]
+    assert pick_best_candidate(entries, "дороги", "мельница")["title"] == ranked[0]["title"]
+    assert rank_candidates([entry("short", 20)], "x", None) == []
+
+def test_download_options_prefer_m4a_and_enable_node_runtime(tmp_path, monkeypatch):
+    monkeypatch.setattr("downloader.shutil.which",
+                        lambda name: "C:/node.exe" if name == "node" else None)
+    options = _download_options(Settings(song="x"), tmp_path)
+    assert options["format"] == "bestaudio[ext=m4a]/bestaudio/best"
+    assert "node" in options["js_runtimes"]
+
+    monkeypatch.setattr("downloader.shutil.which", lambda name: None)
+    options2 = _download_options(Settings(song="x"), tmp_path)
+    assert "js_runtimes" not in options2
+
+def test_download_track_falls_back_to_next_candidate(tmp_path, monkeypatch):
+    import downloader
+    first = entry("Blocked video", 200, "Channel")
+    first["id"] = "bad1"; first["webpage_url"] = "https://y/bad1"
+    second = entry("Good video", 200, "Channel")
+    second["id"] = "good2"; second["webpage_url"] = "https://y/good2"
+    monkeypatch.setattr(
+        downloader, "_search_candidates",
+        lambda query, title, artist, logger: [first, second],
+    )
+    calls = []
+
+    def fake_download(candidate, settings, song_dir, logger):
+        calls.append(candidate["id"])
+        if candidate["id"] == "bad1":
+            raise DownloadError("скачивание", "HTTP Error 403: Forbidden")
+        out = song_dir / "source.mp3"
+        out.write_bytes(b"x")
+        return out
+
+    monkeypatch.setattr(downloader, "_download_audio", fake_download)
+    track = download_track(
+        Settings(song="System of a Down - drugs"), tmp_path,
+        logging.getLogger("karaoke"),
+    )
+    assert calls == ["bad1", "good2"]
+    assert track.video_id == "good2"
+    assert track.title == "drugs" and track.artist == "System of a Down"
+
+def test_download_track_raises_when_all_candidates_fail(tmp_path, monkeypatch):
+    import downloader
+    candidates = []
+    for index in range(2):
+        item = entry(f"Video {index}", 200, "Channel")
+        item["id"] = f"bad{index}"; item["webpage_url"] = f"https://y/bad{index}"
+        candidates.append(item)
+    monkeypatch.setattr(
+        downloader, "_search_candidates",
+        lambda query, title, artist, logger: candidates,
+    )
+
+    def always_fail(candidate, settings, song_dir, logger):
+        raise DownloadError("скачивание", "HTTP Error 403: Forbidden")
+
+    monkeypatch.setattr(downloader, "_download_audio", always_fail)
+    with pytest.raises(DownloadError) as exc_info:
+        download_track(Settings(song="System of a Down - drugs"), tmp_path,
+                       logging.getLogger("karaoke"))
+    assert "403" in exc_info.value.message
 
 def test_local_track_reads_tags_fallback_and_duration(tmp_path):
     src = tmp_path / "Кино - Группа крови.wav"

@@ -206,8 +206,8 @@ def score_candidate(
     return score
 
 
-def pick_best_candidate(entries: list[dict], title: str, artist: str | None) -> dict:
-    """Выбрать запись с максимальным счётом; подходящих нет — `DownloadError`."""
+def rank_candidates(entries: list[dict], title: str, artist: str | None) -> list[dict]:
+    """Отфильтровать и отсортировать кандидатов по убыванию оценки."""
     candidates = [entry for entry in entries if _is_valid_candidate(entry)]
     durations = [
         duration
@@ -215,21 +215,25 @@ def pick_best_candidate(entries: list[dict], title: str, artist: str | None) -> 
         if duration is not None
     ]
     median_duration = median(durations) if durations else None
-
-    best_entry: dict | None = None
-    best_score = float("-inf")
-    for entry in candidates:
+    scored: list[tuple[float, int]] = []
+    for position, entry in enumerate(candidates):
         score = score_candidate(entry, title, artist, median_duration)
-        if score is not None and score > best_score:
-            best_entry, best_score = entry, score
+        if score is not None:
+            scored.append((score, position))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    return [candidates[position] for _, position in scored]
 
-    if best_entry is None:
+
+def pick_best_candidate(entries: list[dict], title: str, artist: str | None) -> dict:
+    """Выбрать запись с максимальным счётом; подходящих нет — `DownloadError`."""
+    ranked = rank_candidates(entries, title, artist)
+    if not ranked:
         raise DownloadError(
             "скачивание",
             "не найдено подходящих результатов",
             hint=_NO_RESULTS_HINT,
         )
-    return best_entry
+    return ranked[0]
 
 
 def _first_tag_value(value: object) -> str | None:
@@ -295,10 +299,17 @@ def local_track(path: Path, song: str, artist: str | None, song_dir: Path) -> Tr
     )
 
 
-def _search_candidate(
+def _js_runtime_options() -> dict:
+    """Подключить Node.js как JS-рантайм yt-dlp, если он установлен."""
+    if not shutil.which("node"):
+        return {}
+    return {"js_runtimes": {"deno": {}, "node": {}}}
+
+
+def _search_candidates(
     query: str, title: str, artist: str | None, logger: logging.Logger
-) -> dict:
-    """Найти ``ytsearch10:<query>`` и выбрать лучший кандидат."""
+) -> list[dict]:
+    """Найти ``ytsearch10:<query>`` и вернуть кандидатов по убыванию оценки."""
     options = {
         "quiet": True,
         "no_warnings": True,
@@ -306,6 +317,7 @@ def _search_candidate(
         "noplaylist": True,
         "skip_download": True,
     }
+    options.update(_js_runtime_options())
     logger.info("Поиск на YouTube: %s", query)
     try:
         with YoutubeDL(options) as ydl:
@@ -318,9 +330,34 @@ def _search_candidate(
         raise DownloadError(
             "скачивание", "не найдено подходящих результатов", hint=_NO_RESULTS_HINT
         )
-    best = pick_best_candidate(entries, title, artist)
-    logger.info("Выбрано: %s", best.get("title") or best.get("id"))
-    return best
+    ranked = rank_candidates(entries, title, artist)
+    if not ranked:
+        raise DownloadError(
+            "скачивание", "не найдено подходящих результатов", hint=_NO_RESULTS_HINT
+        )
+    return ranked
+
+
+def _download_options(settings: Settings, song_dir: Path) -> dict:
+    """Опции yt-dlp для скачивания аудио в mp3."""
+    options = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "noplaylist": True,
+        "retries": 3,
+        "socket_timeout": 30,
+        "outtmpl": str(song_dir / "download.%(ext)s"),
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+    }
+    options.update(_js_runtime_options())
+    if settings.cookies_from_browser:
+        options["cookiesfrombrowser"] = (settings.cookies_from_browser,)
+    return options
 
 
 def _download_audio(entry: dict, settings: Settings, song_dir: Path,
@@ -334,22 +371,9 @@ def _download_audio(entry: dict, settings: Settings, song_dir: Path,
             "скачивание", "у выбранной записи нет ссылки", hint=_DOWNLOAD_HINT
         )
 
-    options = {
-        "format": "bestaudio/best",
-        "noplaylist": True,
-        "retries": 3,
-        "socket_timeout": 30,
-        "outtmpl": str(song_dir / "download.%(ext)s"),
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
-    }
-    if settings.cookies_from_browser:
-        options["cookiesfrombrowser"] = (settings.cookies_from_browser,)
+    for stale in Path(song_dir).glob("download.*"):
+        stale.unlink(missing_ok=True)
+    options = _download_options(settings, Path(song_dir))
 
     logger.info("Скачивание: %s", url)
     try:
@@ -402,8 +426,30 @@ def download_track(settings: Settings, song_dir: Path, logger: logging.Logger) -
     query = " ".join(filter(None, [artist, title]))
     destination_dir.mkdir(parents=True, exist_ok=True)
 
-    entry = _search_candidate(query, title, artist, logger)
-    source = _download_audio(entry, settings, destination_dir, logger)
+    candidates = _search_candidates(query, title, artist, logger)
+    entry: dict | None = None
+    source: Path | None = None
+    last_error: DownloadError | None = None
+    for index, candidate in enumerate(candidates[:3]):
+        label = candidate.get("title") or candidate.get("id")
+        if index == 0:
+            logger.info("Выбрано: %s", label)
+        else:
+            logger.info("Пробую следующий вариант: %s", label)
+        try:
+            source = _download_audio(candidate, settings, destination_dir, logger)
+        except DownloadError as exc:
+            last_error = exc
+            logger.warning("Не удалось скачать «%s»: %s", label, exc.message)
+            continue
+        entry = candidate
+        break
+    if entry is None or source is None:
+        if last_error is not None:
+            raise last_error
+        raise DownloadError(
+            "скачивание", "не удалось скачать ни один вариант", hint=_DOWNLOAD_HINT
+        )
 
     resolved_artist = artist or _artist_from_entry(entry)
     duration = _entry_duration(entry)
